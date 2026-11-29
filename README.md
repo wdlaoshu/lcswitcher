@@ -33,6 +33,7 @@
   - 在 LiveContainer「设置 → 多任务」页面右上角导航栏自动挂载原生 **「微珠设置」** 按钮；
   - 也可在抽屉底部点击 **「微珠」** 按钮随时打开设置页，支持切换**唤出方式（折叠微珠 / 边缘手势）**、**5 种微珠样式**（极简光条 / 无框毛玻璃 / 青紫霓虹 / 黑曜圆珠 / 极光液态）、**折叠透明度**、**显示隐藏应用**（正在运行的隐藏应用始终显示）与**单开默认随系统旋转**，单开与多任务实时共用。
 - **旋转（单任务模式，默认开启）**：单开默认开启随系统自由旋转，单应用独立记忆开关，关闭时无损恢复原始方法实现。
+- **版本与自动更新**：设置页显示当前版本，可手动检查更新；LiveContainer 宿主启动后每 6 小时自动检查 GitHub Release。发现新版本后下载 `LCSwitcher.dylib`，校验 SHA-256 与 arm64 安装名，用 LC 原生 ZSign 重新签名后在 `Documents/Tweaks` 内原子替换，签名失败自动保留旧版本；更新完成提示完全退出 LiveContainer 后重新打开。
 
 ### 4. 无缝替代 LiveContainer 3.8.0+ 原生多任务侧边栏
 - 仅在宿主主进程生效，通过 `_dyld_get_image_name(0)` 自动跳过 `.appex` 多任务子进程，绝不在子进程内重复显示。
@@ -64,7 +65,7 @@ chmod +x build.sh
 编译产物：
 - `LCSwitcher.dylib`（arm64，已 `strip -x` 并 Ad-Hoc 签名，~225 KB）
 - `LCSwitcher.plist`
-- `LCSwitcher_1.3.5_iphoneos-arm.deb`
+- `LCSwitcher_1.3.6_iphoneos-arm.deb`
 - `LCSwitcher.zip`
 
 ---

@@ -8,7 +8,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_NAME="LCSwitcher"
-VERSION="1.3.5"
+VERSION="1.3.6"
 DYLIB_OUT="${SCRIPT_DIR}/${OUTPUT_NAME}.dylib"
 DEB_DIR="${SCRIPT_DIR}/deb_package"
 
@@ -41,6 +41,7 @@ xcrun --sdk iphoneos clang \
     -framework AVKit \
     -framework AVFoundation \
     -I "${SCRIPT_DIR}" \
+    -DLCSWITCHER_VERSION=\"${VERSION}\" \
     -Oz \
     -fno-objc-msgsend-selector-stubs \
     -ffunction-sections \

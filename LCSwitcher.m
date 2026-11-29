@@ -13,9 +13,21 @@
 #import <sys/stat.h>
 #import <signal.h>
 #import <unistd.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <mach-o/loader.h>
+#import <mach/machine.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+
+// 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
+#ifndef LCSWITCHER_VERSION
+#define LCSWITCHER_VERSION "1.3.6"
+#endif
+static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 
 // MARK: - 私有接口声明
 
@@ -2602,6 +2614,526 @@ static void LCAddHiddenAppBadge(UIView *hostView, UIView *iconView, CGFloat chip
 
 @end
 
+// MARK: - GitHub 版本检测与自动更新
+
+static NSString *const LCSwitcherUpdateReleaseAPI = @"https://api.github.com/repos/wdlaoshu/lcswitcher/releases/latest";
+static NSString *const LCSwitcherUpdateAttemptKey = @"LCSwitcherUpdateLastAttempt";
+static NSString *const LCSwitcherUpdateSuccessKey = @"LCSwitcherUpdateLastSuccess";
+static NSString *const LCSwitcherUpdateSkippedKey = @"LCSwitcherUpdateSkippedVersion";
+static NSTimeInterval const LCSwitcherUpdateRefreshInterval = 6.0 * 60.0 * 60.0;
+static NSTimeInterval const LCSwitcherUpdateRetryInterval = 15.0 * 60.0;
+
+static BOOL LCSwitcherVersionIsValid(NSString *version) {
+    if (![version isKindOfClass:[NSString class]] || !version.length) return NO;
+    NSArray<NSString *> *parts = [version componentsSeparatedByString:@"."];
+    if (parts.count != 3) return NO;
+    for (NSString *part in parts) {
+        if (!part.length || part.length > 9) return NO;
+        for (NSUInteger i = 0; i < part.length; i++) {
+            unichar c = [part characterAtIndex:i];
+            if (c < '0' || c > '9') return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL LCSwitcherVersionIsNewer(NSString *candidate, NSString *current) {
+    if (!LCSwitcherVersionIsValid(candidate) || !LCSwitcherVersionIsValid(current)) return NO;
+    NSArray<NSString *> *a = [candidate componentsSeparatedByString:@"."];
+    NSArray<NSString *> *b = [current componentsSeparatedByString:@"."];
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSInteger x = a[i].integerValue;
+        NSInteger y = b[i].integerValue;
+        if (x != y) return x > y;
+    }
+    return NO;
+}
+
+static NSString *LCSwitcherSHA256Hex(NSData *data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+// 只接受单个 arm64 动态库，且 install name 必须指向 LCSwitcher.dylib。
+static BOOL LCSwitcherDataIsDylib(NSData *data) {
+    if (data.length < sizeof(struct mach_header_64) || data.length > 32 * 1024 * 1024) return NO;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)data.bytes;
+    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 || header->filetype != MH_DYLIB) return NO;
+
+    NSUInteger offset = sizeof(struct mach_header_64);
+    if (header->ncmds > 10000 || header->sizeofcmds > data.length - offset) return NO;
+    NSUInteger commandsEnd = offset + header->sizeofcmds;
+    BOOL hasInstallName = NO;
+
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (offset + sizeof(struct load_command) > commandsEnd) return NO;
+        const struct load_command *command = (const struct load_command *)((const uint8_t *)data.bytes + offset);
+        if (command->cmdsize < sizeof(struct load_command) || command->cmdsize > commandsEnd - offset) return NO;
+        if (command->cmd == LC_ID_DYLIB && command->cmdsize >= sizeof(struct dylib_command)) {
+            const struct dylib_command *dylib = (const struct dylib_command *)command;
+            NSUInteger nameOffset = dylib->dylib.name.offset;
+            if (nameOffset < command->cmdsize) {
+                const char *name = (const char *)command + nameOffset;
+                if (memchr(name, 0, command->cmdsize - nameOffset) && strstr(name, "LCSwitcher.dylib")) {
+                    hasInstallName = YES;
+                }
+            }
+        }
+        offset += command->cmdsize;
+    }
+    return hasInstallName;
+}
+
+// 自动更新只允许替换当前真正加载的 LC 全局 Tweaks 目录内的插件，
+// 避免误改 TrollFools 注入的 .app 或其它容器里的副本。
+static NSString *LCSwitcherInstalledDylibPath(void) {
+    Dl_info info;
+    if (dladdr((__bridge void *)[LCSwitcher class], &info) != 0 && info.dli_fname) {
+        NSString *path = [[NSString stringWithUTF8String:info.dli_fname] stringByResolvingSymlinksInPath];
+        if ([path.lastPathComponent isEqualToString:@"LCSwitcher.dylib"] &&
+            [path containsString:@"/Documents/Tweaks/"]) {
+            struct stat st;
+            if (lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+                return path;
+            }
+        }
+    }
+    return nil;
+}
+
+static UIViewController *LCSwitcherUpdateTopViewController(void) {
+    UIWindow *keyWindow = nil;
+    UIWindow *fallbackWindow = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.hidden || !window.rootViewController) continue;
+            if (window.isKeyWindow) { keyWindow = window; break; }
+            if (!fallbackWindow) fallbackWindow = window;
+        }
+        if (keyWindow) break;
+    }
+    UIWindow *window = keyWindow ?: fallbackWindow;
+    UIViewController *controller = window.rootViewController;
+    while (controller.presentedViewController && !controller.presentedViewController.isBeingDismissed) {
+        controller = controller.presentedViewController;
+    }
+    return controller;
+}
+
+static void LCSwitcherPresentUpdateAlert(NSString *title, NSString *message, NSArray<UIAlertAction *> *actions) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = LCSwitcherUpdateTopViewController();
+        if (!presenter) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+        for (UIAlertAction *action in actions) {
+            [alert addAction:action];
+        }
+        [presenter presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static UIAlertAction *LCSwitcherUpdateOKAction(void) {
+    return [UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil];
+}
+
+@interface LCSwitcherUpdateChecker : NSObject
+@property (nonatomic, strong) NSURLSession *session;
++ (instancetype)sharedChecker;
++ (void)scheduleAutomaticCheckIfNeeded;
+- (void)checkForUpdatesUserInitiated:(BOOL)userInitiated;
+@end
+
+@interface LCSwitcherUpdateChecker ()
+- (nullable NSDictionary<NSString *, NSString *> *)releaseFromJSON:(id)json;
+- (void)promptForRelease:(NSDictionary<NSString *, NSString *> *)release;
+- (void)downloadAndInstallRelease:(NSDictionary<NSString *, NSString *> *)release;
+- (UIAlertController *)presentProgressAlertWithMessage:(NSString *)message;
+- (void)finishProgress:(UIAlertController *)progress title:(NSString *)title message:(NSString *)message;
+- (nullable NSString *)saveDownloadedDataForManualInstall:(NSData *)data release:(NSDictionary<NSString *, NSString *> *)release;
+- (void)installUpdateData:(NSData *)data
+                  release:(NSDictionary<NSString *, NSString *> *)release
+                 progress:(UIAlertController *)progress;
+@end
+
+@implementation LCSwitcherUpdateChecker {
+    BOOL _busy;
+}
+
++ (instancetype)sharedChecker {
+    static LCSwitcherUpdateChecker *checker = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        checker = [[LCSwitcherUpdateChecker alloc] init];
+    });
+    return checker;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = 25.0;
+        configuration.timeoutIntervalForResource = 120.0;
+        _session = [NSURLSession sessionWithConfiguration:configuration];
+    }
+    return self;
+}
+
++ (void)scheduleAutomaticCheckIfNeeded {
+    // 只允许 LC 宿主主进程做自动更新：客态进程替换共享 dylib 会造成签名/加载竞态。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (LCIsMultitaskExtensionProcess() || ![LCSwitcher isContainerGuestRunning] || !LCIsLiveContainerHostProcess()) return;
+        // 多任务舞台已经铺开时，宿主窗口可能被客态窗口盖住；此时不弹自动更新提示，避免出现看不见却拦截触摸的弹窗。
+        if (gIsMultitaskHostMode) return;
+
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        NSTimeInterval attempt = [defaults doubleForKey:LCSwitcherUpdateAttemptKey];
+        NSTimeInterval success = [defaults doubleForKey:LCSwitcherUpdateSuccessKey];
+        NSTimeInterval interval = (success >= attempt) ? LCSwitcherUpdateRefreshInterval : LCSwitcherUpdateRetryInterval;
+        if (attempt > 0 && now >= attempt && now - attempt < interval) return;
+        [[self sharedChecker] checkForUpdatesUserInitiated:NO];
+    });
+}
+
+- (void)checkForUpdatesUserInitiated:(BOOL)userInitiated {
+    if (LCIsMultitaskExtensionProcess()) return;
+    if (!LCIsLiveContainerHostProcess()) {
+        if (userInitiated) {
+            LCSwitcherPresentUpdateAlert(@"无法检查更新",
+                                         @"请在 LiveContainer 主界面（不是沙盒应用内）检查更新。",
+                                         @[LCSwitcherUpdateOKAction()]);
+        }
+        return;
+    }
+
+    @synchronized (self) {
+        if (_busy) {
+            if (userInitiated) {
+                LCSwitcherPresentUpdateAlert(@"正在检查", @"上一次检查还没有结束，请稍候。", @[LCSwitcherUpdateOKAction()]);
+            }
+            return;
+        }
+        _busy = YES;
+    }
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setDouble:[NSDate date].timeIntervalSince1970 forKey:LCSwitcherUpdateAttemptKey];
+    [defaults synchronize];
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:LCSwitcherUpdateReleaseAPI]];
+    request.timeoutInterval = 25.0;
+    [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"LCSwitcher" forHTTPHeaderField:@"User-Agent"];
+
+    __weak typeof(self) weakSelf = self;
+    [[_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSDictionary *release = nil;
+        NSString *failure = nil;
+
+        if (error) {
+            failure = error.localizedDescription;
+        } else if (status != 200) {
+            failure = [NSString stringWithFormat:@"GitHub 返回状态码 %ld", (long)status];
+        } else {
+            NSError *jsonError = nil;
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+            release = [strongSelf releaseFromJSON:json];
+            if (!release) failure = jsonError.localizedDescription ?: @"发布信息不完整或缺少有效资源。";
+        }
+
+        @synchronized (strongSelf) { strongSelf->_busy = NO; }
+
+        if (!release) {
+            if (userInitiated) {
+                LCSwitcherPresentUpdateAlert(@"检查更新失败", failure ?: @"请稍后重试。", @[LCSwitcherUpdateOKAction()]);
+            }
+            return;
+        }
+
+        [defaults setDouble:[NSDate date].timeIntervalSince1970 forKey:LCSwitcherUpdateSuccessKey];
+        [defaults synchronize];
+
+        if (!LCSwitcherVersionIsNewer(release[@"version"], LCSwitcherVersionString)) {
+            if (userInitiated) {
+                LCSwitcherPresentUpdateAlert(@"已是最新版本",
+                                             [NSString stringWithFormat:@"当前 v%@ 已是最新版本。", LCSwitcherVersionString],
+                                             @[LCSwitcherUpdateOKAction()]);
+            }
+            return;
+        }
+
+        NSString *skipped = [defaults stringForKey:LCSwitcherUpdateSkippedKey];
+        if (!userInitiated && [skipped isEqualToString:release[@"version"]]) return;
+
+        [strongSelf promptForRelease:release];
+    }] resume];
+}
+
+- (nullable NSDictionary<NSString *, NSString *> *)releaseFromJSON:(id)json {
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *tag = json[@"tag_name"];
+    if (![tag isKindOfClass:[NSString class]] || !tag.length) return nil;
+    NSString *version = ([tag hasPrefix:@"v"] || [tag hasPrefix:@"V"]) ? [tag substringFromIndex:1] : tag;
+    if (!LCSwitcherVersionIsValid(version)) return nil;
+
+    id body = json[@"body"];
+    NSString *notes = [body isKindOfClass:[NSString class]] ? body : @"";
+    notes = [notes stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    notes = [notes stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (notes.length > 1800) {
+        NSRange range = [notes rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 1800)];
+        notes = [[notes substringWithRange:range] stringByAppendingString:@"\n…（完整说明见 GitHub Release）"];
+    }
+    if (!notes.length) notes = @"此版本未提供更新说明。";
+
+    id assets = json[@"assets"];
+    if (![assets isKindOfClass:[NSArray class]]) return nil;
+    for (id asset in assets) {
+        if (![asset isKindOfClass:[NSDictionary class]]) continue;
+        NSString *name = asset[@"name"];
+        if (![name isEqualToString:@"LCSwitcher.dylib"]) continue;
+        NSString *downloadURL = asset[@"browser_download_url"];
+        NSString *digest = asset[@"digest"];
+        if (![downloadURL isKindOfClass:[NSString class]] || !downloadURL.length) continue;
+        if (![digest isKindOfClass:[NSString class]] || ![digest hasPrefix:@"sha256:"] || digest.length != 71) continue;
+        NSURL *url = [NSURL URLWithString:downloadURL];
+        if (!url || ![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"github.com"]) continue;
+        return @{
+            @"version": version,
+            @"tag": tag,
+            @"notes": notes,
+            @"url": downloadURL,
+            @"digest": digest
+        };
+    }
+    return nil;
+}
+
+- (void)promptForRelease:(NSDictionary<NSString *, NSString *> *)release {
+    NSString *title = [NSString stringWithFormat:@"发现新版本 %@", release[@"tag"]];
+    NSString *message = [NSString stringWithFormat:@"当前版本 v%@\n\n%@", LCSwitcherVersionString, release[@"notes"]];
+    __weak typeof(self) weakSelf = self;
+
+    UIAlertAction *install = [UIAlertAction actionWithTitle:@"立即更新" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [weakSelf downloadAndInstallRelease:release];
+    }];
+    UIAlertAction *skip = [UIAlertAction actionWithTitle:@"跳过此版本" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:release[@"version"] forKey:LCSwitcherUpdateSkippedKey];
+        [defaults synchronize];
+    }];
+    UIAlertAction *later = [UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil];
+
+    LCSwitcherPresentUpdateAlert(title, message, @[install, skip, later]);
+}
+
+- (void)downloadAndInstallRelease:(NSDictionary<NSString *, NSString *> *)release {
+    // 用户刚点完「立即更新」，系统还在收起确认框；等它 dismiss 完再弹进度框，
+    // 否则会撞上 "already presenting" 导致进度框弹不出来。
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        UIAlertController *progress = [strongSelf presentProgressAlertWithMessage:@"正在下载更新…"];
+        if (!progress) return;
+
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:release[@"url"]]];
+        request.timeoutInterval = 90.0;
+        [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];
+        [request setValue:@"LCSwitcher" forHTTPHeaderField:@"User-Agent"];
+
+        [[strongSelf->_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+
+        if (error || status != 200 || !data.length) {
+            NSString *reason = error.localizedDescription ?: [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status];
+            [strongSelf finishProgress:progress title:@"更新失败" message:reason];
+            return;
+        }
+
+        NSString *expected = [(NSString *)release[@"digest"] substringFromIndex:@"sha256:".length].lowercaseString;
+        NSString *actual = LCSwitcherSHA256Hex(data);
+        if (![actual isEqualToString:expected]) {
+            [strongSelf finishProgress:progress title:@"更新失败" message:@"SHA-256 校验不通过，已拒绝安装。"];
+            return;
+        }
+        if (!LCSwitcherDataIsDylib(data)) {
+            [strongSelf finishProgress:progress title:@"更新失败" message:@"下载的文件不是有效的 arm64 LCSwitcher.dylib。"];
+            return;
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            progress.message = @"正在签名并替换插件…";
+            [strongSelf installUpdateData:data release:release progress:progress];
+        });
+        }] resume];
+    });
+}
+
+- (UIAlertController *)presentProgressAlertWithMessage:(NSString *)message {
+    UIViewController *presenter = LCSwitcherUpdateTopViewController();
+    if (!presenter) return nil;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"正在更新 LCSwitcher"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [presenter presentViewController:alert animated:NO completion:nil];
+    return alert;
+}
+
+- (void)finishProgress:(UIAlertController *)progress title:(NSString *)title message:(NSString *)message {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [progress dismissViewControllerAnimated:YES completion:^{
+            LCSwitcherPresentUpdateAlert(title, message ?: @"", @[LCSwitcherUpdateOKAction()]);
+        }];
+    });
+}
+
+- (nullable NSString *)saveDownloadedDataForManualInstall:(NSData *)data release:(NSDictionary<NSString *, NSString *> *)release {
+    NSString *documents = [LCSwitcher realHostDocumentsDirectory];
+    if (!documents.length) return nil;
+    NSString *filename = [NSString stringWithFormat:@"LCSwitcher-%@.dylib", release[@"version"] ?: @"update"];
+    NSString *path = [documents stringByAppendingPathComponent:filename];
+    return [data writeToFile:path options:NSDataWritingAtomic error:nil] ? path : nil;
+}
+
+- (void)installUpdateData:(NSData *)data
+                  release:(NSDictionary<NSString *, NSString *> *)release
+                 progress:(UIAlertController *)progress {
+    NSString *destination = LCSwitcherInstalledDylibPath();
+    if (!destination) {
+        [self finishProgress:progress
+                        title:@"无法自动替换"
+                      message:@"当前插件不是从 LiveContainer 的 Documents/Tweaks 加载的（例如 TrollFools 注入或越狱安装）。请到 GitHub Releases 手动下载替换。"];
+        return;
+    }
+
+    Class utils = NSClassFromString(@"LCUtils");
+    Class shared = NSClassFromString(@"LCSharedUtils");
+    SEL signSelector = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
+    SEL certificateSelector = NSSelectorFromString(@"certificateData");
+    SEL passwordSelector = NSSelectorFromString(@"certificatePassword");
+
+    BOOL signerReady = utils && [utils respondsToSelector:signSelector] &&
+                       [utils respondsToSelector:certificateSelector] &&
+                       shared && [shared respondsToSelector:passwordSelector];
+    if (signerReady) {
+        @try {
+            id certificate = ((id (*)(id, SEL))objc_msgSend)(utils, certificateSelector);
+            id password = ((id (*)(id, SEL))objc_msgSend)(shared, passwordSelector);
+            signerReady = [certificate isKindOfClass:[NSData class]] && [certificate length] > 0 &&
+                          [password isKindOfClass:[NSString class]] && [password length] > 0;
+        } @catch (__unused NSException *exception) {
+            signerReady = NO;
+        }
+    }
+
+    if (!signerReady) {
+        NSString *saved = [self saveDownloadedDataForManualInstall:data release:release];
+        NSString *path = saved ?: @"（保存失败，请直接到 Releases 下载）";
+        [self finishProgress:progress
+                        title:@"需要手动签名"
+                      message:[NSString stringWithFormat:@"当前环境没有可用的 LC 签名接口。\n新版本已保存到：\n%@\n请到 Tweaks 页面导入并签名。", path]];
+        return;
+    }
+
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    struct stat info;
+    if (lstat(destination.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) {
+        [self finishProgress:progress title:@"更新失败" message:@"原插件不是普通文件，未进行替换。"];
+        return;
+    }
+
+    // 在 Tweaks 的隐藏子目录里暂存并签名，避免半成品以 .dylib 形式被 LC 当成第二个插件加载；
+    // 只有签名/校验全部通过后才原子 rename 覆盖正式文件，任何一步失败旧版本都完好无损。
+    NSString *stagingDirectory = [[destination stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".lcswitcher-update"];
+    if (![fileManager createDirectoryAtPath:stagingDirectory withIntermediateDirectories:YES attributes:nil error:nil]) {
+        [self finishProgress:progress title:@"更新失败" message:@"无法创建临时更新目录。"];
+        return;
+    }
+    NSString *temporary = [stagingDirectory stringByAppendingPathComponent:@"LCSwitcher.dylib"];
+
+    NSError *writeError = nil;
+    if (![data writeToFile:temporary options:NSDataWritingAtomic error:&writeError]) {
+        [fileManager removeItemAtPath:stagingDirectory error:nil];
+        [self finishProgress:progress title:@"更新失败" message:[NSString stringWithFormat:@"写入临时文件失败：%@", writeError.localizedDescription ?: @"未知错误"]];
+        return;
+    }
+    chmod(temporary.fileSystemRepresentation, MAX(info.st_mode & 0777, 0755));
+    if (![[NSData dataWithContentsOfFile:temporary] isEqualToData:data]) {
+        [fileManager removeItemAtPath:stagingDirectory error:nil];
+        [self finishProgress:progress title:@"更新失败" message:@"写入后校验失败，旧版本未被修改。"];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    __block BOOL completionDelivered = NO;
+    void (^finishInstall)(BOOL, NSError *) = ^(BOOL success, NSError *signError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || completionDelivered) return;
+            completionDelivered = YES;
+
+            BOOL verified = success;
+            if (verified) {
+                BOOL (*checkSignature)(const char *) = (BOOL (*)(const char *))dlsym(RTLD_DEFAULT, "checkCodeSignature");
+                if (checkSignature) {
+                    verified = checkSignature(temporary.fileSystemRepresentation);
+                }
+            }
+
+            if (!verified) {
+                [fileManager removeItemAtPath:stagingDirectory error:nil];
+                [strongSelf finishProgress:progress
+                                        title:@"更新失败"
+                                      message:[NSString stringWithFormat:@"签名或校验失败，旧版本未被修改。\n%@", signError.localizedDescription ?: @"请到 Tweaks 页面手动导入签名。"]];
+                return;
+            }
+
+            if (rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
+                [fileManager removeItemAtPath:stagingDirectory error:nil];
+                [strongSelf finishProgress:progress title:@"更新失败" message:@"替换插件文件失败，旧版本未被修改。"];
+                return;
+            }
+            [fileManager removeItemAtPath:stagingDirectory error:nil];
+            [strongSelf finishProgress:progress
+                                    title:@"更新完成"
+                                  message:[NSString stringWithFormat:@"已更新到 v%@。\n请完全退出 LiveContainer 后重新打开，新版本才会加载。", release[@"version"]]];
+        });
+    };
+
+    SEL signSelector2 = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
+    if (!utils || ![utils respondsToSelector:signSelector2]) {
+        finishInstall(NO, [NSError errorWithDomain:@"LCSwitcher.Update" code:1 userInfo:@{NSLocalizedDescriptionKey: @"当前 LC 未提供 ZSign 签名接口"}]);
+        return;
+    }
+
+    @try {
+        ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(utils, signSelector2,
+            @[[NSURL fileURLWithPath:temporary]],
+            ^(BOOL success, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    finishInstall(success, error);
+                });
+            });
+    } @catch (NSException *exception) {
+        finishInstall(NO, [NSError errorWithDomain:@"LCSwitcher.Update" code:2 userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"签名接口异常"}]);
+    }
+}
+
+@end
+
 // MARK: - 原生微珠设置面板 (LCSwitcherSettingsViewController)
 
 @interface LCSwitcherSettingsViewController : UITableViewController
@@ -2687,7 +3219,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    return 4;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -2703,7 +3235,8 @@ static void LCReleaseModalHostWindowIfUnused(void);
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"手势与液态边框";
     if (section == 1) return @"抽屉网格布局";
-    return @"单开模式";
+    if (section == 2) return @"单开模式";
+    return @"版本与更新";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -2713,7 +3246,10 @@ static void LCReleaseModalHostWindowIfUnused(void);
     if (section == 1) {
         return @"支持列表与 3/4/5 列切换、隐藏应用名与显示隐藏应用；关闭显示时，正在运行的隐藏应用仍会保留。抽屉内长按应用可直接关闭对应进程。";
     }
-    return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
+    if (section == 2) {
+        return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
+    }
+    return @"自动检查更新每 6 小时执行一次；更新会下载并替换当前插件，完全退出 LiveContainer 后重新打开生效。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2813,12 +3349,20 @@ static void LCReleaseModalHostWindowIfUnused(void);
             [sw addTarget:self action:@selector(handleShowHiddenAppsChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         }
-    } else {
+    } else if (indexPath.section == 2) {
         cell.textLabel.text = @"单开默认随系统旋转";
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = _defaultFollowRotate;
         [sw addTarget:self action:@selector(handleRotateDefaultChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
+    } else {
+        cell.textLabel.text = [NSString stringWithFormat:@"当前版本 v%@", LCSwitcherVersionString];
+        UIButton *checkButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [checkButton setTitle:@"检查更新" forState:UIControlStateNormal];
+        checkButton.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        [checkButton addTarget:self action:@selector(handleCheckUpdateTapped) forControlEvents:UIControlEventTouchUpInside];
+        [checkButton sizeToFit];
+        cell.accessoryView = checkButton;
     }
 
     return cell;
@@ -2855,6 +3399,10 @@ static void LCReleaseModalHostWindowIfUnused(void);
     _collapsedOpacity = stepped;
     _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf((float)stepped * 100.0f)];
     [self persistConfig];
+}
+
+- (void)handleCheckUpdateTapped {
+    [[LCSwitcherUpdateChecker sharedChecker] checkForUpdatesUserInitiated:YES];
 }
 
 - (void)handleRotateDefaultChanged:(UISwitch *)sw {
@@ -5433,5 +5981,7 @@ __attribute__((constructor)) static void LCSwitcherInit(void) {
             LCInstallMultitaskSidebarReplacementHooksIfNeeded();
             [LCSwitcher setupIfNeeded];
         }];
+
+        [LCSwitcherUpdateChecker scheduleAutomaticCheckIfNeeded];
     }
 }
