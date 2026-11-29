@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.3"
+#define LCSWITCHER_VERSION "1.4.4"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -44,10 +44,26 @@ static void LCSavePersistedMultitaskFullscreen(BOOL enabled) {
 static NSString *const LCSwitcherMultitaskBlocklistKey = @"LCSwitcher_MultitaskBlocklist";
 static NSString *const LCSwitcherMultitaskBlocklistDidChangeNotification = @"LCSwitcherMultitaskBlocklistDidChangeNotification";
 
+static NSUserDefaults *LCBlocklistSharedDefaults(void) {
+    Class shared = NSClassFromString(@"LCSharedUtils");
+    if (shared && [shared respondsToSelector:NSSelectorFromString(@"appGroupID")]) {
+        NSString *gid = [shared performSelector:NSSelectorFromString(@"appGroupID")];
+        if ([gid isKindOfClass:[NSString class]] && gid.length) {
+            return [[NSUserDefaults alloc] initWithSuiteName:gid];
+        }
+    }
+    return [[NSUserDefaults alloc] initWithSuiteName:@"group.com.kdt.livecontainer.shared"];
+}
+
 static NSMutableDictionary<NSString *, NSNumber *> *LCBlocklistMap(void) {
-    id obj = [[NSUserDefaults standardUserDefaults] dictionaryForKey:LCSwitcherMultitaskBlocklistKey];
-    if (![obj isKindOfClass:[NSDictionary class]]) return [NSMutableDictionary dictionary];
-    return [obj mutableCopy];
+    NSMutableDictionary<NSString *, NSNumber *> *map = [NSMutableDictionary dictionary];
+    id standard = [[NSUserDefaults standardUserDefaults] dictionaryForKey:LCSwitcherMultitaskBlocklistKey];
+    if ([standard isKindOfClass:[NSDictionary class]]) [map addEntriesFromDictionary:standard];
+    // Guest 进程读不到宿主的 standardUserDefaults，屏蔽列表同时写入 AppGroup，
+    // 单开被屏蔽应用时才能在这里判断出来并跳过浮窗。
+    id shared = [LCBlocklistSharedDefaults() dictionaryForKey:LCSwitcherMultitaskBlocklistKey];
+    if ([shared isKindOfClass:[NSDictionary class]]) [map addEntriesFromDictionary:shared];
+    return map;
 }
 
 static BOOL LCIsFolderMultitaskBlocked(NSString *folderName) {
@@ -75,6 +91,9 @@ static void LCSetFolderMultitaskBlocked(NSString *folderName, NSString *appPath,
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setObject:map forKey:LCSwitcherMultitaskBlocklistKey];
     [defaults synchronize];
+    NSUserDefaults *sharedDefaults = LCBlocklistSharedDefaults();
+    [sharedDefaults setObject:map forKey:LCSwitcherMultitaskBlocklistKey];
+    [sharedDefaults synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:LCSwitcherMultitaskBlocklistDidChangeNotification object:nil];
 }
 
@@ -4791,6 +4810,11 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
         }
     }
 
+    // 被屏蔽的应用单开时不挂载微珠/抽屉，但仍保留上面的旋转/缩放 Hook。
+    if (!gIsMultitaskHostMode && LCIsFolderMultitaskBlocked([self currentGuestFolderName])) {
+        return;
+    }
+
     // 宿主多任务模式下立即挂载，单任务模式下轻量延时 0.2 秒极速挂载微珠
     if (gIsMultitaskHostMode) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -6286,17 +6310,41 @@ static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
 
 static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError *)) {
     Class shared = LCFindHostClass(@"LCSharedUtils") ?: NSClassFromString(@"LCSharedUtils");
-    BOOL launched = NO;
-    NSString *folder = [[NSUserDefaults standardUserDefaults] stringForKey:@"selected"];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *folder = [defaults stringForKey:@"selected"];
+    NSString *container = [defaults stringForKey:@"selectedContainer"];
     if (![folder isKindOfClass:[NSString class]]) folder = @"";
+    if (![container isKindOfClass:[NSString class]]) container = @"";
 
-    if (shared) {
-        // LC 3.8 标准入口
+    // 优先走 LC 自己的 URL 启动通道：它会从 LCAppInfo.plist 读取 classicMode，
+    // 比直接传 classicMode:0 更接近应用列表长按 Run 的原生行为。
+    BOOL launched = NO;
+    NSString *encodedFolder = LCPercentEncodeQueryValue(folder);
+    NSString *encodedContainer = LCPercentEncodeQueryValue(container);
+    NSString *urlString = encodedContainer.length
+        ? [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@&container-folder-name=%@", encodedFolder, encodedContainer]
+        : [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encodedFolder];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (shared && url && [shared respondsToSelector:NSSelectorFromString(@"launchToGuestAppWithURL:")]) {
+        launched = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(shared, NSSelectorFromString(@"launchToGuestAppWithURL:"), url);
+    }
+
+    // 退回 classicMode 入口，但读取应用自身的 classicMode，而不是硬编码 0。
+    if (!launched && shared) {
+        NSInteger classicMode = 0;
+        NSString *docs = [LCSwitcher realHostDocumentsDirectory];
+        NSString *appPath = docs.length ? [[docs stringByAppendingPathComponent:@"Applications"] stringByAppendingPathComponent:folder] : nil;
+        NSDictionary *info = appPath.length ? [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]] : nil;
+        if ([info isKindOfClass:[NSDictionary class]] && [info[@"classicMode"] boolValue]) {
+            id cache = info[@"LCClassicModeCache"];
+            if ([cache isKindOfClass:[NSDictionary class]]) {
+                classicMode = [cache[@"defaultClassicMode"] integerValue];
+            }
+        }
         SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
         if ([shared respondsToSelector:classicSel]) {
-            launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, 0);
+            launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, (NSUInteger)classicMode);
         }
-        // 部分 Gnoix / 旧版 LC 只暴露无参入口
         if (!launched) {
             SEL noArgSel = NSSelectorFromString(@"launchToGuestApp");
             if ([shared respondsToSelector:noArgSel]) {
@@ -6304,27 +6352,11 @@ static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError 
                 launched = YES;
             }
         }
-        // 再用 URL 入口兜底
-        if (!launched) {
-            SEL urlSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
-            if ([shared respondsToSelector:urlSel]) {
-                NSString *encoded = LCPercentEncodeQueryValue(folder);
-                NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded]];
-                if (url) {
-                    launched = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(shared, urlSel, url);
-                }
-            }
-        }
     }
 
-    // 最后兜底：直接让系统把 livecontainer:// 交给 LC 处理
-    if (!launched) {
-        NSString *encoded = LCPercentEncodeQueryValue(folder);
-        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded]];
-        if (url) {
-            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-            launched = YES;
-        }
+    if (!launched && url) {
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        launched = YES;
     }
 
     if (completion) {
