@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.3.7"
+#define LCSWITCHER_VERSION "1.3.8"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 
@@ -2741,19 +2741,51 @@ static BOOL LCSwitcherDataIsDylib(NSData *data) {
     return hasInstallName;
 }
 
-// 自动更新只允许替换当前真正加载的 LC 全局 Tweaks 目录内的插件，
-// 避免误改 TrollFools 注入的 .app 或其它容器里的副本。
+static NSString *LCUpdateRegularPath(NSString *path) {
+    if (!path.length) return nil;
+    NSString *resolved = [path stringByResolvingSymlinksInPath];
+    struct stat st;
+    if (lstat(resolved.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+        return resolved;
+    }
+    return nil;
+}
+
+// 自动更新只允许替换 LC 真正加载的全局 Tweaks 目录内的插件。
+// 注意：宿主开启「Load Tweaks to LiveContainer Itself」后，目录通常是
+// <app group>/LiveContainer/Tweaks，而不是 Documents/Tweaks；
+// 以 LC 自己导出的 LC_GLOBAL_TWEAKS_FOLDER 为准，避免路径判断直接失败。
 static NSString *LCSwitcherInstalledDylibPath(void) {
+    NSString *tweaksDirectory = nil;
+    const char *envFolder = getenv("LC_GLOBAL_TWEAKS_FOLDER");
+    if (envFolder && envFolder[0]) {
+        tweaksDirectory = [[NSString stringWithUTF8String:envFolder] stringByResolvingSymlinksInPath];
+    }
+
+    NSString *loadedPath = nil;
     Dl_info info;
     if (dladdr((__bridge void *)[LCSwitcher class], &info) != 0 && info.dli_fname) {
-        NSString *path = [[NSString stringWithUTF8String:info.dli_fname] stringByResolvingSymlinksInPath];
-        if ([path.lastPathComponent isEqualToString:@"LCSwitcher.dylib"] &&
-            [path containsString:@"/Documents/Tweaks/"]) {
-            struct stat st;
-            if (lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
-                return path;
-            }
+        loadedPath = LCUpdateRegularPath([NSString stringWithUTF8String:info.dli_fname]);
+    }
+    if (loadedPath && [loadedPath.lastPathComponent isEqualToString:@"LCSwitcher.dylib"]) {
+        NSString *loadedDirectory = loadedPath.stringByDeletingLastPathComponent;
+        if (tweaksDirectory) {
+            if ([loadedDirectory isEqualToString:tweaksDirectory]) return loadedPath;
+        } else if ([loadedPath containsString:@"/Tweaks/"]) {
+            return loadedPath;
         }
+    }
+
+    if (tweaksDirectory) {
+        NSString *candidate = LCUpdateRegularPath([tweaksDirectory stringByAppendingPathComponent:@"LCSwitcher.dylib"]);
+        if (candidate) return candidate;
+    }
+
+    // 兼容没有 LC_GLOBAL_TWEAKS_FOLDER 的旧版 LC
+    NSString *documents = [LCSwitcher realHostDocumentsDirectory];
+    if (documents.length) {
+        NSString *candidate = LCUpdateRegularPath([[documents stringByAppendingPathComponent:@"Tweaks"] stringByAppendingPathComponent:@"LCSwitcher.dylib"]);
+        if (candidate) return candidate;
     }
     return nil;
 }
@@ -2798,7 +2830,7 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
 @property (nonatomic, strong) NSURLSession *session;
 + (instancetype)sharedChecker;
 + (void)scheduleAutomaticCheckIfNeeded;
-- (void)checkForUpdatesUserInitiated:(BOOL)userInitiated;
+- (void)checkForUpdatesUserInitiated:(BOOL)userInitiated completion:(nullable void (^)(void))completion;
 @end
 
 @interface LCSwitcherUpdateChecker ()
@@ -2850,18 +2882,29 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
         NSTimeInterval success = [defaults doubleForKey:LCSwitcherUpdateSuccessKey];
         NSTimeInterval interval = (success >= attempt) ? LCSwitcherUpdateRefreshInterval : LCSwitcherUpdateRetryInterval;
         if (attempt > 0 && now >= attempt && now - attempt < interval) return;
-        [[self sharedChecker] checkForUpdatesUserInitiated:NO];
+        [[self sharedChecker] checkForUpdatesUserInitiated:NO completion:nil];
     });
 }
 
-- (void)checkForUpdatesUserInitiated:(BOOL)userInitiated {
-    if (LCIsMultitaskExtensionProcess()) return;
+- (void)checkForUpdatesUserInitiated:(BOOL)userInitiated completion:(nullable void (^)(void))completion {
+    __block BOOL finished = NO;
+    void (^finishCheck)(void) = ^{
+        if (finished) return;
+        finished = YES;
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+    };
+
+    if (LCIsMultitaskExtensionProcess()) {
+        finishCheck();
+        return;
+    }
     if (!LCIsLiveContainerHostProcess()) {
         if (userInitiated) {
             LCSwitcherPresentUpdateAlert(@"无法检查更新",
                                          @"请在 LiveContainer 主界面（不是沙盒应用内）检查更新。",
                                          @[LCSwitcherUpdateOKAction()]);
         }
+        finishCheck();
         return;
     }
 
@@ -2870,6 +2913,7 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
             if (userInitiated) {
                 LCSwitcherPresentUpdateAlert(@"正在检查", @"上一次检查还没有结束，请稍候。", @[LCSwitcherUpdateOKAction()]);
             }
+            finishCheck();
             return;
         }
         _busy = YES;
@@ -2887,7 +2931,10 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
     __weak typeof(self) weakSelf = self;
     [[_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf) {
+            finishCheck();
+            return;
+        }
 
         NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         NSDictionary *release = nil;
@@ -2905,6 +2952,7 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
         }
 
         @synchronized (strongSelf) { strongSelf->_busy = NO; }
+        finishCheck();
 
         if (!release) {
             if (userInitiated) {
@@ -3065,9 +3113,17 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
                  progress:(UIAlertController *)progress {
     NSString *destination = LCSwitcherInstalledDylibPath();
     if (!destination) {
+        const char *envFolder = getenv("LC_GLOBAL_TWEAKS_FOLDER");
+        NSString *folderText = (envFolder && envFolder[0]) ? [NSString stringWithUTF8String:envFolder] : @"(未设置)";
+        NSString *loadedText = @"(未知)";
+        Dl_info info;
+        if (dladdr((__bridge void *)[LCSwitcher class], &info) != 0 && info.dli_fname) {
+            loadedText = [NSString stringWithUTF8String:info.dli_fname];
+        }
+        NSLog(@"[LCSwitcher] 自动更新找不到目标插件，TWEAKS=%@ LOADED=%@", folderText, loadedText);
         [self finishProgress:progress
                         title:@"无法自动替换"
-                      message:@"当前插件不是从 LiveContainer 的 Documents/Tweaks 加载的（例如 TrollFools 注入或越狱安装）。请到 GitHub Releases 手动下载替换。"];
+                      message:[NSString stringWithFormat:@"没有在 LC 的 Tweaks 目录找到 LCSwitcher.dylib。\nLC_GLOBAL_TWEAKS_FOLDER：%@\n当前加载路径：%@\n\n请确认插件是通过 LiveContainer Tweaks 页面导入并启用的；TrollFools/越狱注入方式请手动更新。", folderText, loadedText]];
         return;
     }
 
@@ -3202,6 +3258,8 @@ static void LCReleaseModalHostWindowIfUnused(void);
     BOOL _showAppNames;
     BOOL _showHiddenApps;
     UILabel *_opacityValueLabel;
+    UITableViewCell *_checkUpdateCell;
+    UIButton *_checkUpdateButton;
 }
 
 - (instancetype)init {
@@ -3415,6 +3473,8 @@ static void LCReleaseModalHostWindowIfUnused(void);
         [checkButton addTarget:self action:@selector(handleCheckUpdateTapped) forControlEvents:UIControlEventTouchUpInside];
         [checkButton sizeToFit];
         cell.accessoryView = checkButton;
+        _checkUpdateCell = cell;
+        _checkUpdateButton = checkButton;
     }
 
     return cell;
@@ -3454,7 +3514,32 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (void)handleCheckUpdateTapped {
-    [[LCSwitcherUpdateChecker sharedChecker] checkForUpdatesUserInitiated:YES];
+    UITableViewCell *cell = _checkUpdateCell;
+    UIButton *button = _checkUpdateButton;
+    if (!cell || !button) {
+        [[LCSwitcherUpdateChecker sharedChecker] checkForUpdatesUserInitiated:YES completion:nil];
+        return;
+    }
+
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.color = [UIColor secondaryLabelColor];
+    [spinner startAnimating];
+    [UIView transitionWithView:cell duration:0.18 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+        cell.accessoryView = spinner;
+    } completion:nil];
+
+    __weak typeof(self) weakSelf = self;
+    [[LCSwitcherUpdateChecker sharedChecker] checkForUpdatesUserInitiated:YES completion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UITableViewCell *currentCell = strongSelf->_checkUpdateCell;
+        UIButton *currentButton = strongSelf->_checkUpdateButton;
+        if (!currentCell || !currentButton) return;
+        [spinner stopAnimating];
+        [UIView transitionWithView:currentCell duration:0.18 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+            currentCell.accessoryView = currentButton;
+        } completion:nil];
+    }];
 }
 
 - (void)handleRotateDefaultChanged:(UISwitch *)sw {
