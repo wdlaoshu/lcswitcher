@@ -27,6 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *appPath;
 @property (nonatomic, strong, nullable) UIImage *icon;
 @property (nonatomic, assign) BOOL isJITEnabled;
+/// 是否被 LiveContainer/Gnoix 标记为隐藏应用（仅在设置开启“显示隐藏应用”时才会出现在列表）
+@property (nonatomic, assign) BOOL isHidden;
 
 - (instancetype)initWithName:(NSString *)name
                   folderName:(NSString *)folderName

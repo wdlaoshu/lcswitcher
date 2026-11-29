@@ -98,6 +98,11 @@ static CFMutableDictionaryRef gOrigSupportedOrientationsIMPs = NULL;
 static void (*orig_VC_viewWillAppear)(id, SEL, BOOL) = NULL;
 static UIInterfaceOrientationMask (*orig_App_supportedInterfaceOrientationsForWindow)(id, SEL, UIWindow *) = NULL;
 static UIInterfaceOrientationMask (*orig_Delegate_supportedInterfaceOrientationsForWindow)(id, SEL, UIApplication *, UIWindow *) = NULL;
+// 记录这三个方法本体，关闭“跟随系统旋转”时才能原样还原；
+// 否则再次打开时 gOrientationHooksInstalled 仍为 YES，viewWillAppear 钩子永远不会重装。
+static Method gVCViewWillAppearMethod = NULL;
+static Method gAppSupportedOrientationsMethod = NULL;
+static Method gDelegateSupportedOrientationsMethod = NULL;
 static void (*orig_Window_setFrame)(id, SEL, CGRect) = NULL;
 
 static UIInterfaceOrientationMask LCDesiredAutoRotateMask(void) {
@@ -198,12 +203,33 @@ static CGFloat LCSharedCollapsedOpacity(void) {
     return 0.80;
 }
 
+static BOOL LCSharedShowHiddenApps(void) {
+    NSNumber *n = LCLoadSharedConfig()[@"showHiddenApps"];
+    if ([n isKindOfClass:[NSNumber class]]) {
+        return n.boolValue;
+    }
+    return NO;
+}
+
 static BOOL LCSharedDefaultFollowSystemOrientation(void) {
     NSNumber *n = LCLoadSharedConfig()[@"defaultFollowSystemOrientation"];
     if ([n isKindOfClass:[NSNumber class]]) {
         return n.boolValue;
     }
     return YES;
+}
+
+// URL 查询参数专用编码：URLQueryAllowedCharacterSet 会放行 & = + ? #，
+// 文件夹名里含这些字符时会把 bundle-name 参数拆坏，这里只保留 RFC 3986  unreserved 字符。
+static NSString *LCPercentEncodeQueryValue(NSString *value) {
+    static NSCharacterSet *s_allowed = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_allowed = [NSCharacterSet characterSetWithCharactersInString:
+                     @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    });
+    if (!value.length) return @"";
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:s_allowed] ?: value;
 }
 
 static BOOL LCLoadForceAutoRotateForFolder(NSString *folderName) {
@@ -339,6 +365,23 @@ static void LCRestoreOrientationHooks(void) {
         CFDictionaryApplyFunction(gOrigSupportedOrientationsIMPs, LCRestoreOrientationMethodEntry, NULL);
         CFDictionaryRemoveAllValues(gOrigSupportedOrientationsIMPs);
     }
+    if (gVCViewWillAppearMethod && orig_VC_viewWillAppear) {
+        method_setImplementation(gVCViewWillAppearMethod, (IMP)orig_VC_viewWillAppear);
+    }
+    if (gAppSupportedOrientationsMethod && orig_App_supportedInterfaceOrientationsForWindow) {
+        method_setImplementation(gAppSupportedOrientationsMethod, (IMP)orig_App_supportedInterfaceOrientationsForWindow);
+    }
+    if (gDelegateSupportedOrientationsMethod && orig_Delegate_supportedInterfaceOrientationsForWindow) {
+        method_setImplementation(gDelegateSupportedOrientationsMethod, (IMP)orig_Delegate_supportedInterfaceOrientationsForWindow);
+    }
+    gVCViewWillAppearMethod = NULL;
+    gAppSupportedOrientationsMethod = NULL;
+    gDelegateSupportedOrientationsMethod = NULL;
+    orig_VC_viewWillAppear = NULL;
+    orig_App_supportedInterfaceOrientationsForWindow = NULL;
+    orig_Delegate_supportedInterfaceOrientationsForWindow = NULL;
+    // 复位安装标记，下次开启时可重新 swizzle（原实现已还原，不会递归）
+    gOrientationHooksInstalled = NO;
 }
 
 static void LCInstallOrientationHooksIfNeeded(void) {
@@ -353,12 +396,14 @@ static void LCInstallOrientationHooksIfNeeded(void) {
         Method mViewWillAppear = class_getInstanceMethod([UIViewController class], @selector(viewWillAppear:));
         if (mViewWillAppear && method_getImplementation(mViewWillAppear) != (IMP)hook_VC_viewWillAppear) {
             orig_VC_viewWillAppear = (void (*)(id, SEL, BOOL))method_setImplementation(mViewWillAppear, (IMP)hook_VC_viewWillAppear);
+            gVCViewWillAppearMethod = mViewWillAppear;
         }
 
         Class appClass = [UIApplication class];
         Method mAppSupported = class_getInstanceMethod(appClass, @selector(supportedInterfaceOrientationsForWindow:));
         if (mAppSupported && method_getImplementation(mAppSupported) != (IMP)hook_App_supportedInterfaceOrientationsForWindow) {
             orig_App_supportedInterfaceOrientationsForWindow = (UIInterfaceOrientationMask (*)(id, SEL, UIWindow *))method_setImplementation(mAppSupported, (IMP)hook_App_supportedInterfaceOrientationsForWindow);
+            gAppSupportedOrientationsMethod = mAppSupported;
         }
 
         id<UIApplicationDelegate> appDelegate = [UIApplication sharedApplication].delegate;
@@ -367,6 +412,7 @@ static void LCInstallOrientationHooksIfNeeded(void) {
             Method mDelSupported = class_getInstanceMethod(delClass, @selector(application:supportedInterfaceOrientationsForWindow:));
             if (mDelSupported && method_getImplementation(mDelSupported) != (IMP)hook_Delegate_supportedInterfaceOrientationsForWindow) {
                 orig_Delegate_supportedInterfaceOrientationsForWindow = (UIInterfaceOrientationMask (*)(id, SEL, UIApplication *, UIWindow *))method_setImplementation(mDelSupported, (IMP)hook_Delegate_supportedInterfaceOrientationsForWindow);
+                gDelegateSupportedOrientationsMethod = mDelSupported;
             }
         }
     }
@@ -1424,6 +1470,12 @@ static void LCApplyScreenScaleNow(void) {
         return;
     }
 
+    // 上一次会话可能停在“已创建 controller 但没真正激活”（启动被拒/延迟中再次点击）。
+    // 必须先清理旧会话，否则旧 videoCallVC 被覆盖后其 view 上仍挂着 bounds KVO，释放即崩。
+    if (self.pipController || self.videoCallVC) {
+        [self cleanupAndRestore];
+    }
+
     UIWindow *targetWin = [self findPrimaryTargetWindow];
     if (!targetWin || !targetWin.rootViewController.view) {
         if (completion) completion(NO, @"未找到可投屏的应用窗口");
@@ -1466,6 +1518,11 @@ static void LCApplyScreenScaleNow(void) {
     [vc.view addObserver:self forKeyPath:@"bounds" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionInitial context:nil];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 期间可能已被 stopPiP / 新会话替换，旧 block 不能再启动
+        if (self.pipController != controller) {
+            if (completion) completion(NO, nil);
+            return;
+        }
         [controller startPictureInPicture];
         if (completion) completion(YES, nil);
     });
@@ -1493,7 +1550,7 @@ static void LCApplyScreenScaleNow(void) {
 }
 
 - (void)cleanupAndRestore {
-    if (self.videoCallVC && self.videoCallVC.isViewLoaded) {
+    if (self.videoCallVC) {
         @try {
             [self.videoCallVC.view removeObserver:self forKeyPath:@"bounds"];
         } @catch (__unused NSException *e) {}
@@ -1521,7 +1578,9 @@ static void LCApplyScreenScaleNow(void) {
 }
 
 - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController != self.pipController) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (pictureInPictureController != self.pipController) return;
         UIWindow *win = self.sourceWindow;
         UIView *contentView = win.rootViewController.view;
         if (!win || !contentView || !self.wrapperView || !self.videoCallVC) return;
@@ -1546,14 +1605,18 @@ static void LCApplyScreenScaleNow(void) {
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController != self.pipController) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (pictureInPictureController != self.pipController) return;
         [self cleanupAndRestore];
     });
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController failedToStartPictureInPictureWithError:(NSError *)error {
     NSLog(@"[LCSwitcher] ❌ 画中画启动失败: %@", error.localizedDescription);
+    if (pictureInPictureController != self.pipController) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (pictureInPictureController != self.pipController) return;
         [self cleanupAndRestore];
     });
 }
@@ -1585,6 +1648,37 @@ static void LCApplyScreenScaleNow(void) {
 - (void)setTrueFullscreenActive:(BOOL)active;
 
 @end
+
+// 隐藏应用角标：黑底 + 划线眼睛，放在图标左上角，和右上角的前台/后台状态点、置顶图钉互不冲突
+static void LCAddHiddenAppBadge(UIView *hostView, UIView *iconView, CGFloat chipSize) {
+    if (!hostView || !iconView || chipSize < 8.0) return;
+
+    UIView *chip = [[UIView alloc] init];
+    chip.translatesAutoresizingMaskIntoConstraints = NO;
+    chip.userInteractionEnabled = NO;
+    chip.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
+    chip.layer.cornerRadius = chipSize * 0.5;
+    chip.layer.borderWidth = 0.5;
+    chip.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.30].CGColor;
+
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:chipSize * 0.52
+                                                                                       weight:UIImageSymbolWeightBold];
+    UIImageView *glyph = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"eye.slash.fill" withConfiguration:cfg]];
+    glyph.translatesAutoresizingMaskIntoConstraints = NO;
+    glyph.userInteractionEnabled = NO;
+    glyph.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    [chip addSubview:glyph];
+    [hostView addSubview:chip];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [chip.widthAnchor constraintEqualToConstant:chipSize],
+        [chip.heightAnchor constraintEqualToConstant:chipSize],
+        [chip.centerXAnchor constraintEqualToAnchor:iconView.leadingAnchor constant:chipSize * 0.5],
+        [chip.centerYAnchor constraintEqualToAnchor:iconView.topAnchor constant:chipSize * 0.5],
+        [glyph.centerXAnchor constraintEqualToAnchor:chip.centerXAnchor],
+        [glyph.centerYAnchor constraintEqualToAnchor:chip.centerYAnchor]
+    ]];
+}
 
 @implementation LCSwitcherDrawerView {
     UIView *_contentContainerView;
@@ -2339,6 +2433,10 @@ static void LCApplyScreenScaleNow(void) {
         [trailingView.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
     ]];
 
+    if (app.isHidden) {
+        LCAddHiddenAppBadge(card, iconView, 13.0);
+    }
+
     objc_setAssociatedObject(card, "LCAppInfoObject", app, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [card addTarget:self action:@selector(handleTileTouchDown:) forControlEvents:UIControlEventTouchDown];
     [card addTarget:self action:@selector(handleTileTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
@@ -2403,6 +2501,10 @@ static void LCApplyScreenScaleNow(void) {
             [pinBadge.widthAnchor constraintEqualToConstant:11.0],
             [pinBadge.heightAnchor constraintEqualToConstant:11.0]
         ]];
+    }
+
+    if (app.isHidden) {
+        LCAddHiddenAppBadge(tile, iconView, MAX(10.0, iconSide * 0.28));
     }
 
     if (showName) {
@@ -2493,6 +2595,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     BOOL _defaultFollowRotate;
     NSUInteger _gridColumns;
     BOOL _showAppNames;
+    BOOL _showHiddenApps;
     UILabel *_opacityValueLabel;
 }
 
@@ -2513,6 +2616,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     _defaultFollowRotate = LCSharedDefaultFollowSystemOrientation();
     _gridColumns = LCSharedGridColumns();
     _showAppNames = LCSharedShowAppNames();
+    _showHiddenApps = LCSharedShowHiddenApps();
     self.tableView.allowsSelection = NO;
 }
 
@@ -2539,7 +2643,8 @@ static void LCReleaseModalHostWindowIfUnused(void);
         @"collapsedOpacity": @(fmin(fmax((double)_collapsedOpacity, 0.4), 1.0)),
         @"defaultFollowSystemOrientation": @(_defaultFollowRotate),
         @"gridColumns": @(validCols),
-        @"showAppNames": @(_showAppNames)
+        @"showAppNames": @(_showAppNames),
+        @"showHiddenApps": @(_showHiddenApps)
     });
 }
 
@@ -2569,7 +2674,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
         return [_sidebarStyle isEqualToString:@"floatingBead"] ? 3 : 1;
     }
     if (section == 1) {
-        return 2;
+        return 3;
     }
     return 1;
 }
@@ -2585,7 +2690,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
         return @"单任务与多任务实时共用；按住液态边框 0.5 秒可上下拖动或左右换边。";
     }
     if (section == 1) {
-        return @"支持列表与 3/4/5 列切换及隐藏应用名；抽屉内长按应用可直接关闭对应进程。";
+        return @"支持列表与 3/4/5 列切换、隐藏应用名与显示隐藏应用；抽屉内长按应用可直接关闭对应进程。";
     }
     return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
 }
@@ -2674,11 +2779,17 @@ static void LCReleaseModalHostWindowIfUnused(void);
             seg.selectedSegmentIndex = (_gridColumns == 1) ? 0 : ((_gridColumns == 3) ? 1 : ((_gridColumns == 4) ? 2 : 3));
             [seg addTarget:self action:@selector(handleGridColumnsChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"宫格显示应用名";
             UISwitch *sw = [[UISwitch alloc] init];
             sw.on = _showAppNames;
             [sw addTarget:self action:@selector(handleShowNamesChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+        } else {
+            cell.textLabel.text = @"显示隐藏应用";
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = _showHiddenApps;
+            [sw addTarget:self action:@selector(handleShowHiddenAppsChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         }
     } else {
@@ -2707,6 +2818,11 @@ static void LCReleaseModalHostWindowIfUnused(void);
     [self persistConfig];
 }
 
+- (void)handleShowHiddenAppsChanged:(UISwitch *)sw {
+    _showHiddenApps = sw.isOn;
+    [self persistConfig];
+}
+
 - (void)handleSidebarStyleChanged:(UISegmentedControl *)seg {
     _sidebarStyle = (seg.selectedSegmentIndex == 1) ? @"edgeSwipe" : @"floatingBead";
     [self persistConfig];
@@ -2723,19 +2839,45 @@ static void LCReleaseModalHostWindowIfUnused(void);
 - (void)handleRotateDefaultChanged:(UISwitch *)sw {
     _defaultFollowRotate = sw.isOn;
     [self persistConfig];
+    // 立即对当前单开应用重算并应用，而不是等下次重启才生效
+    if (!gIsMultitaskHostMode) {
+        NSString *folder = [LCSwitcher currentGuestFolderName];
+        gForceAutoRotateEnabled = LCLoadForceAutoRotateForFolder(folder);
+        LCInstallOrientationHooksIfNeeded();
+        LCRefreshInterfaceOrientationsNow();
+    }
 }
 
 @end
 
 static UIWindow *gLCModalHostWindow = nil;
+static __weak UIWindow *gLCModalPreviousKeyWindow = nil;
+
+static UIWindow *LCCurrentKeyWindow(void) {
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (w.isKeyWindow) return w;
+        }
+    }
+    return nil;
+}
 
 static void LCReleaseModalHostWindowIfUnused(void) {
     if (!gLCModalHostWindow) return;
     UIViewController *root = gLCModalHostWindow.rootViewController;
     if (!root.presentedViewController || root.presentedViewController.isBeingDismissed) {
-        gLCModalHostWindow.hidden = YES;
-        gLCModalHostWindow.rootViewController = nil;
+        UIWindow *previousKey = gLCModalPreviousKeyWindow;
+        UIWindow *modalWindow = gLCModalHostWindow;
+        modalWindow.hidden = YES;
+        modalWindow.rootViewController = nil;
         gLCModalHostWindow = nil;
+        gLCModalPreviousKeyWindow = nil;
+        // 设置浮层用过 makeKeyAndVisible，隐藏后必须把 key 还给原来的窗口，
+        // 否则键盘焦点 / 画中画取源窗口 / 旋转策略都会继续指向这个空窗口。
+        if (previousKey && !previousKey.hidden && previousKey.windowScene == modalWindow.windowScene) {
+            [previousKey makeKeyWindow];
+        }
     }
 }
 
@@ -2760,6 +2902,13 @@ static UIViewController *LCEnsureTopLevelModalHostController(void) {
         root.view.backgroundColor = [UIColor clearColor];
         win.rootViewController = root;
         gLCModalHostWindow = win;
+    } else if (activeScene && gLCModalHostWindow.windowScene != activeScene) {
+        // 多场景（iPad 分屏 / scene 重连）后复用旧窗口会 present 到不可见场景
+        gLCModalHostWindow.windowScene = activeScene;
+    }
+    UIWindow *currentKey = LCCurrentKeyWindow();
+    if (currentKey && currentKey != gLCModalHostWindow && currentKey.windowScene == activeScene) {
+        gLCModalPreviousKeyWindow = currentKey;
     }
     gLCModalHostWindow.hidden = NO;
     [gLCModalHostWindow makeKeyAndVisible];
@@ -2803,7 +2952,12 @@ static void LCPresentBeadSettingsSheet(void) {
         LCSwitcherSettingsViewController *vc = [[LCSwitcherSettingsViewController alloc] init];
         UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
         nav.modalPresentationStyle = UIModalPresentationPageSheet;
-        [presenter presentViewController:nav animated:YES completion:nil];
+        [presenter presentViewController:nav animated:YES completion:^{
+            // present 失败时这个全屏透明窗口会吞掉所有触摸，必须立刻回收
+            if (!presenter.presentedViewController) {
+                LCReleaseModalHostWindowIfUnused();
+            }
+        }];
     });
 }
 
@@ -2974,10 +3128,13 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     }
 
     CGPoint viewPoint = [self.view convertPoint:point fromView:window];
-    if (self.isDrawerOpen) {
+    // 关闭动画的 0.28s 内 isDrawerOpen 已经是 NO，但面板还看得见；
+    // 只按 isDrawerOpen 判断会让这一下触摸穿透到下层 App，改成同时看 alpha。
+    BOOL drawerVisible = self.isDrawerOpen || self.drawerView.alpha > 0.01;
+    if (drawerVisible) {
         if (CGRectContainsPoint(self.drawerView.frame, viewPoint)) {
             CGPoint p = [self.drawerView convertPoint:point fromView:window];
-            return [self.drawerView hitTest:p withEvent:event];
+            return [self.drawerView hitTest:p withEvent:event] ?: self.drawerView;
         }
         if (CGRectContainsPoint(self.dimmingMaskView.frame, viewPoint)) {
             return self.dimmingMaskView;
@@ -3514,14 +3671,20 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     if (!targetUUID.length) {
         NSString *docs = [LCSwitcher realHostDocumentsDirectory];
         NSString *plistPath = [[docs stringByAppendingPathComponent:@"Applications"] stringByAppendingPathComponent:[app.folderName stringByAppendingPathComponent:@"LCAppInfo.plist"]];
-        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        id infoObj = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        NSDictionary *info = [infoObj isKindOfClass:[NSDictionary class]] ? infoObj : nil;
         targetUUID = info[@"LCDataUUID"] ?: @"";
     }
+    __weak typeof(self) weakSelf = self;
     id gnoix = LCGnoixBridge();
     if (gnoix && targetUUID.length) {
         SEL termSel = NSSelectorFromString(@"terminateSessionWithDataUUID:");
         if ([gnoix respondsToSelector:termSel]) {
             ((void (*)(id, SEL, NSString *))objc_msgSend)(gnoix, termSel, targetUUID);
+            // 终止成功后也要刷新抽屉，否则已关闭的卡片会一直留在列表里
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf refreshAppList];
+            });
             return;
         }
     }
@@ -3537,7 +3700,6 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             }
         } @catch (__unused NSException *e) {}
     }
-    __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [weakSelf refreshAppList];
     });
@@ -3861,6 +4023,7 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     if (!items.count) return @[];
 
     NSMutableArray<LCSwitcherAppInfo *> *results = [NSMutableArray array];
+    BOOL showHiddenApps = LCSharedShowHiddenApps();
 
     for (NSString *item in items) {
         NSString *fullPath = [appsDir stringByAppendingPathComponent:item];
@@ -3876,8 +4039,19 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
         NSString *lcAppInfoPath = [fullPath stringByAppendingPathComponent:@"LCAppInfo.plist"];
         if (![fm fileExistsAtPath:infoPlistPath]) continue;
 
-        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath] ?: @{};
-        NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath] ?: @{};
+        // plist 根对象不一定是字典（损坏 / 被其它工具改写），直接下标会 unrecognized selector 崩溃
+        id plistObj = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath];
+        if (![plistObj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *plist = plistObj;
+        id lcInfoObj = [NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath];
+        NSDictionary *lcInfo = [lcInfoObj isKindOfClass:[NSDictionary class]] ? lcInfoObj : @{};
+
+        // LiveContainer/Gnoix 的「隐藏应用」开关写在 LCAppInfo.plist 的 isHidden，
+        // 默认与原版列表一致（不显示）；用户可在设置里打开「显示隐藏应用」。
+        BOOL isHiddenApp = [lcInfo[@"isHidden"] boolValue];
+        if (isHiddenApp && !showHiddenApps) {
+            continue;
+        }
 
         NSString *name = plist[@"CFBundleDisplayName"] ?: plist[@"CFBundleName"] ?: [item stringByReplacingOccurrencesOfString:@".app" withString:@""];
         NSString *bundleId = plist[@"CFBundleIdentifier"] ?: @"";
@@ -3895,6 +4069,7 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
                                                                       appPath:fullPath
                                                                          icon:icon
                                                                  isJITEnabled:isJIT];
+        info.isHidden = isHiddenApp;
         [results addObject:info];
     }
 
@@ -4252,7 +4427,7 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
                     ((void (*)(id, SEL, NSString *, id))objc_msgSend)(lcUtilsCls, launchSel, app.name ?: resolvedFolder, cb);
                     return;
                 }
-                NSString *encodedFolder = [resolvedFolder stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: resolvedFolder;
+                NSString *encodedFolder = LCPercentEncodeQueryValue(resolvedFolder);
                 NSString *urlStr = [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encodedFolder];
                 NSURL *url = [NSURL URLWithString:urlStr];
                 if (url) {
@@ -4275,10 +4450,23 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             resolvedFolder = [resolvedFolder stringByAppendingString:@".app"];
         }
 
+        // 目标目录必须真实存在：列表可能是旧的，应用被删除/改名后再点，
+        // 旧逻辑仍会写凭据并 SIGKILL 自杀，表现为“一点就闪退且没切过去”。
+        BOOL appIsDir = NO;
+        BOOL appExists = appPath.length > 0 && [fm fileExistsAtPath:appPath isDirectory:&appIsDir] && appIsDir;
+        if (!appExists) {
+            NSLog(@"[LCSwitcher] ⚠️ 目标应用目录不存在，已取消切换: folder=%@ path=%@", app.folderName, appPath);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO);
+            });
+            return;
+        }
+
         NSString *finalUUID = app.dataUUID;
         if (!finalUUID.length && appPath.length) {
             NSString *lcAppInfoPath = [appPath stringByAppendingPathComponent:@"LCAppInfo.plist"];
-            NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath];
+            id lcInfoObj = [NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath];
+            NSDictionary *lcInfo = [lcInfoObj isKindOfClass:[NSDictionary class]] ? lcInfoObj : nil;
             finalUUID = lcInfo[@"LCDataUUID"] ?: @"";
         }
         if (!finalUUID.length) {
@@ -4522,8 +4710,8 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     if (![schemes containsObject:@"gnoix"]) [schemes addObject:@"gnoix"];
 
     NSString *primaryScheme = schemes.firstObject ?: @"livecontainer";
-    NSString *encodedFolder = [folderName stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: folderName;
-    NSString *encodedUUID = [dataUUID stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: dataUUID;
+    NSString *encodedFolder = LCPercentEncodeQueryValue(folderName);
+    NSString *encodedUUID = LCPercentEncodeQueryValue(dataUUID);
 
     // 核心协议：livecontainer-launch 带参唤醒，兼容官方 LiveContainer 与 Gnoix 容器
     NSString *primaryUrlStr = [NSString stringWithFormat:@"%@://livecontainer-launch?bundle-name=%@&container-folder-name=%@&folder-name=%@",
