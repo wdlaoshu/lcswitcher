@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.2"
+#define LCSWITCHER_VERSION "1.4.3"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -172,6 +172,15 @@ static UIInterfaceOrientationMask LCDesiredAutoRotateMask(void) {
         return UIInterfaceOrientationMaskAll;
     }
     return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+
+// 跟随系统旋转不能把「只支持横屏」的游戏强行掰成竖屏。
+// 在 App 自身支持的方向内放开旋转：横屏游戏仍然只返回横屏，竖屏 App 仍然只返回竖屏。
+static UIInterfaceOrientationMask LCRotateMaskWithinAppSupport(UIInterfaceOrientationMask original) {
+    UIInterfaceOrientationMask desired = LCDesiredAutoRotateMask();
+    UIInterfaceOrientationMask result = original & desired;
+    if (result == 0) result = original;
+    return result;
 }
 
 static NSString *LCForceAutoRotateKeyForFolder(NSString *folderName) {
@@ -323,31 +332,31 @@ static BOOL hook_VC_shouldAutorotate(id self, SEL _cmd) {
 }
 
 static UIInterfaceOrientationMask hook_VC_supportedInterfaceOrientations(id self, SEL _cmd) {
-    if (gForceAutoRotateEnabled) {
-        return LCDesiredAutoRotateMask();
-    }
+    UIInterfaceOrientationMask original = UIInterfaceOrientationMaskAllButUpsideDown;
     if (gOrigSupportedOrientationsIMPs) {
         Method m = class_getInstanceMethod(object_getClass(self), _cmd);
         IMP orig = m ? (IMP)CFDictionaryGetValue(gOrigSupportedOrientationsIMPs, m) : NULL;
         if (orig) {
-            return ((UIInterfaceOrientationMask (*)(id, SEL))orig)(self, _cmd);
+            original = ((UIInterfaceOrientationMask (*)(id, SEL))orig)(self, _cmd);
+            if (!gForceAutoRotateEnabled) return original;
+            return LCRotateMaskWithinAppSupport(original);
         }
     }
-    return UIInterfaceOrientationMaskAllButUpsideDown;
+    return gForceAutoRotateEnabled ? LCRotateMaskWithinAppSupport(original) : original;
 }
 
 static UIInterfaceOrientationMask hook_App_supportedInterfaceOrientationsForWindow(id self, SEL _cmd, UIWindow *window) {
-    if (gForceAutoRotateEnabled) {
-        return LCDesiredAutoRotateMask();
-    }
-    return orig_App_supportedInterfaceOrientationsForWindow ? orig_App_supportedInterfaceOrientationsForWindow(self, _cmd, window) : UIInterfaceOrientationMaskAllButUpsideDown;
+    UIInterfaceOrientationMask original = orig_App_supportedInterfaceOrientationsForWindow
+        ? orig_App_supportedInterfaceOrientationsForWindow(self, _cmd, window)
+        : UIInterfaceOrientationMaskAllButUpsideDown;
+    return gForceAutoRotateEnabled ? LCRotateMaskWithinAppSupport(original) : original;
 }
 
 static UIInterfaceOrientationMask hook_Delegate_supportedInterfaceOrientationsForWindow(id self, SEL _cmd, UIApplication *application, UIWindow *window) {
-    if (gForceAutoRotateEnabled) {
-        return LCDesiredAutoRotateMask();
-    }
-    return orig_Delegate_supportedInterfaceOrientationsForWindow ? orig_Delegate_supportedInterfaceOrientationsForWindow(self, _cmd, application, window) : UIInterfaceOrientationMaskAllButUpsideDown;
+    UIInterfaceOrientationMask original = orig_Delegate_supportedInterfaceOrientationsForWindow
+        ? orig_Delegate_supportedInterfaceOrientationsForWindow(self, _cmd, application, window)
+        : UIInterfaceOrientationMaskAllButUpsideDown;
+    return gForceAutoRotateEnabled ? LCRotateMaskWithinAppSupport(original) : original;
 }
 
 static void LCHookVCClassIfNeeded(Class cls) {
@@ -4452,12 +4461,14 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             }
         }
     }
-    if (gIsMultitaskHostMode) {
-        // 屏蔽应用不出现在多任务抽屉；正在多任务运行的保留到关闭为止，避免窗口失联。
+    {
+        // 屏蔽应用不再出现在任何模式的抽屉；多任务里正在运行的保留到关闭，避免窗口失联。
         NSMutableArray<LCSwitcherAppInfo *> *visibleApps = [NSMutableArray arrayWithCapacity:apps.count];
         for (LCSwitcherAppInfo *candidate in apps) {
-            if (LCIsFolderMultitaskBlocked(candidate.folderName) &&
-                ![runningUUIDs containsObject:candidate.dataUUID ?: @""]) {
+            if (LCIsFolderMultitaskBlocked(candidate.folderName)) {
+                if (gIsMultitaskHostMode && [runningUUIDs containsObject:candidate.dataUUID ?: @""]) {
+                    [visibleApps addObject:candidate];
+                }
                 continue;
             }
             [visibleApps addObject:candidate];
