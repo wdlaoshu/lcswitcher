@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.1"
+#define LCSWITCHER_VERSION "1.4.2"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -6274,16 +6274,52 @@ static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
 }
 
 static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError *)) {
-    Class shared = LCFindHostClass(@"LCSharedUtils");
-    SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
+    Class shared = LCFindHostClass(@"LCSharedUtils") ?: NSClassFromString(@"LCSharedUtils");
     BOOL launched = NO;
-    if (shared && [shared respondsToSelector:classicSel]) {
-        launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, 0);
+    NSString *folder = [[NSUserDefaults standardUserDefaults] stringForKey:@"selected"];
+    if (![folder isKindOfClass:[NSString class]]) folder = @"";
+
+    if (shared) {
+        // LC 3.8 标准入口
+        SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
+        if ([shared respondsToSelector:classicSel]) {
+            launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, 0);
+        }
+        // 部分 Gnoix / 旧版 LC 只暴露无参入口
+        if (!launched) {
+            SEL noArgSel = NSSelectorFromString(@"launchToGuestApp");
+            if ([shared respondsToSelector:noArgSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(shared, noArgSel);
+                launched = YES;
+            }
+        }
+        // 再用 URL 入口兜底
+        if (!launched) {
+            SEL urlSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
+            if ([shared respondsToSelector:urlSel]) {
+                NSString *encoded = LCPercentEncodeQueryValue(folder);
+                NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded]];
+                if (url) {
+                    launched = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(shared, urlSel, url);
+                }
+            }
+        }
     }
+
+    // 最后兜底：直接让系统把 livecontainer:// 交给 LC 处理
+    if (!launched) {
+        NSString *encoded = LCPercentEncodeQueryValue(folder);
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded]];
+        if (url) {
+            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+            launched = YES;
+        }
+    }
+
     if (completion) {
         completion(nil, launched ? nil : [NSError errorWithDomain:@"LCSwitcher.Blocklist"
                                                             code:1
-                                                        userInfo:@{NSLocalizedDescriptionKey: @"该应用已加入多任务屏蔽，但当前无法切换到单任务启动。"}]);
+                                                        userInfo:@{NSLocalizedDescriptionKey: @"该应用已加入多任务屏蔽，但当前 LC 不允许直接切单开。请关闭所有多任务窗口后从 LC 主列表启动，或重启 LC 后再试。"}]);
     }
 }
 
