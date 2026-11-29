@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.3.6"
+#define LCSWITCHER_VERSION "1.3.7"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 
@@ -1352,8 +1352,8 @@ static void LCApplyScreenScaleNow(void) {
 @property (nonatomic, strong, nullable) AVPictureInPictureController *pipController;
 @property (nonatomic, strong, nullable) AVPictureInPictureVideoCallViewController *videoCallVC;
 @property (nonatomic, strong, nullable) UIView *wrapperView;
-@property (nonatomic, weak, nullable) UIWindow *sourceWindow;
-@property (nonatomic, weak, nullable) UIView *capturedView;
+@property (nonatomic, strong, nullable) UIWindow *sourceWindow;
+@property (nonatomic, strong, nullable) UIView *capturedView;
 @property (nonatomic, assign) CGRect savedFrame;
 @property (nonatomic, assign) UIViewAutoresizing savedAutoresizingMask;
 @property (nonatomic, assign) CGAffineTransform savedTransform;
@@ -1375,6 +1375,39 @@ static void LCApplyScreenScaleNow(void) {
         instance = [[LCPictureInPictureManager alloc] init];
     });
     return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserver:self selector:@selector(handleAppWillTerminate) name:UIApplicationWillTerminateNotification object:nil];
+        [center addObserver:self selector:@selector(handleAppDidEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)handleAppDidEnterBackground {
+    // 如果 controller 还残留但 PiP 并未真正激活，说明上一轮关闭没有走完清理；
+    // 进后台时立刻回收，避免系统把这个空会话重新拉起来。
+    if (self.pipController && !self.pipController.isPictureInPictureActive) {
+        [self cleanupAndRestore];
+    }
+}
+
+- (void)handleAppWillTerminate {
+    if (self.pipController) {
+        self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
+        self.pipController.delegate = nil;
+        if (self.pipController.isPictureInPictureActive) {
+            [self.pipController stopPictureInPicture];
+        }
+    }
+    [self cleanupAndRestore];
 }
 
 - (BOOL)isPiPActive {
@@ -1513,7 +1546,9 @@ static void LCApplyScreenScaleNow(void) {
 
     AVPictureInPictureControllerContentSource *contentSource = [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:targetWin contentViewController:vc];
     AVPictureInPictureController *controller = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
-    controller.canStartPictureInPictureAutomaticallyFromInline = YES;
+    // 绝不能让系统在 App 进入后台/被划掉时自动重启 PiP：
+    // 上一轮刚关闭、内容视图已归还时自动重启会得到一个没有内容的黑屏 PiP 窗口。
+    controller.canStartPictureInPictureAutomaticallyFromInline = NO;
     controller.delegate = self;
     SEL controlsSel = NSSelectorFromString(@"setControlsStyle:");
     if ([controller respondsToSelector:controlsSel]) {
@@ -1541,8 +1576,14 @@ static void LCApplyScreenScaleNow(void) {
 }
 
 - (void)stopPiP {
-    if (self.pipController && self.pipController.isPictureInPictureActive) {
-        [self.pipController stopPictureInPicture];
+    AVPictureInPictureController *controller = self.pipController;
+    if (!controller) {
+        [self cleanupAndRestore];
+        return;
+    }
+    controller.canStartPictureInPictureAutomaticallyFromInline = NO;
+    if (controller.isPictureInPictureActive) {
+        [controller stopPictureInPicture];
     } else {
         [self cleanupAndRestore];
     }
@@ -1562,6 +1603,15 @@ static void LCApplyScreenScaleNow(void) {
 }
 
 - (void)cleanupAndRestore {
+    AVPictureInPictureController *controller = self.pipController;
+    if (controller) {
+        // 先摘掉 delegate，避免 stop 触发的回调再次进入 cleanup。
+        controller.delegate = nil;
+        if (controller.isPictureInPictureActive) {
+            [controller stopPictureInPicture];
+        }
+    }
+
     if (self.videoCallVC) {
         @try {
             [self.videoCallVC.view removeObserver:self forKeyPath:@"bounds"];
@@ -1574,7 +1624,9 @@ static void LCApplyScreenScaleNow(void) {
         view.transform = self.savedTransform;
         view.autoresizingMask = self.savedAutoresizingMask;
         view.frame = win.bounds;
-        [win addSubview:view];
+        if (view.superview != win) {
+            [win addSubview:view];
+        }
     }
 
     self.wrapperView.transform = CGAffineTransformIdentity;
