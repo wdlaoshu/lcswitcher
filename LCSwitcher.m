@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.3.11"
+#define LCSWITCHER_VERSION "1.3.12"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -3147,19 +3147,8 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
         return;
     }
 
-    // 无论能否自动签名，都先把旧文件备份到 Documents，方便手动恢复。
-    NSString *backupPath = nil;
-    NSString *documents = [LCSwitcher realHostDocumentsDirectory];
-    if (documents.length) {
-        backupPath = [documents stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"LCSwitcher-backup-%@.dylib", LCSwitcherVersionString]];
-        [fileManager removeItemAtPath:backupPath error:nil];
-        if (![fileManager copyItemAtPath:destination toPath:backupPath error:nil]) {
-            backupPath = nil;
-        }
-    }
-
-    // 在 Tweaks 的隐藏子目录里暂存，避免半成品以 .dylib 形式被 LC 当成第二个插件。
+    // 在 Tweaks 的隐藏子目录里暂存并签名，避免半成品以 .dylib 形式被 LC 当成第二个插件；
+    // 只有签名/校验全部通过后才原子 rename 覆盖正式文件，任何一步失败旧版本都完好无损。
     NSString *stagingDirectory = [[destination stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".lcswitcher-update"];
     if (![fileManager createDirectoryAtPath:stagingDirectory withIntermediateDirectories:YES attributes:nil error:nil]) {
         [self finishProgress:progress title:@"更新失败" message:@"无法创建临时更新目录。"];
@@ -3203,12 +3192,24 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
     __weak typeof(self) weakSelf = self;
     __block BOOL completionDelivered = NO;
 
-    // 关键：无论签名是否成功，都把新文件替换到目标位置；签名失败只提示手动签名。
-    void (^replaceAndFinish)(BOOL, NSError *) = ^(BOOL signedOK, NSError *signError) {
+    // 安全策略：签名成功才覆盖；签名不可用/失败时保留旧插件，只把新文件存到 Documents 让用户手动导入。
+    // 直接替换成未签名文件会导致 LC 无法加载/切换该模块，反而把插件弄坏。
+    void (^finishInstall)(BOOL, NSError *) = ^(BOOL signedOK, NSError *signError) {
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || completionDelivered) return;
             completionDelivered = YES;
+
+            if (!signedOK) {
+                [fileManager removeItemAtPath:stagingDirectory error:nil];
+                NSString *saved = [strongSelf saveDownloadedDataForManualInstall:data release:release];
+                NSString *path = saved ?: @"（保存失败，请直接到 Releases 下载）";
+                NSString *reason = signError.localizedDescription ?: @"当前环境没有可用的 LC 签名接口";
+                [strongSelf finishProgress:progress
+                                        title:@"需要手动签名"
+                                      message:[NSString stringWithFormat:@"%@\n\n新版本已保存到：\n%@\n\n请到 LiveContainer → Tweaks 页面：\n1. 左滑删除旧的 LCSwitcher.dylib（LC 不允许同名直接覆盖导入）\n2. 点右上角 + 导入上面的文件\n3. 点击签名按钮，然后完全退出并重开 LC\n\n旧版本未被替换，当前插件仍可正常使用。", reason, path]];
+                return;
+            }
 
             if (rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
                 [fileManager removeItemAtPath:stagingDirectory error:nil];
@@ -3216,24 +3217,15 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
                 return;
             }
             [fileManager removeItemAtPath:stagingDirectory error:nil];
-
-            NSString *backupText = backupPath.length ? backupPath : @"（未生成备份）";
-            if (signedOK) {
-                [strongSelf finishProgress:progress
-                                        title:@"更新完成"
-                                      message:[NSString stringWithFormat:@"已更新到 v%@ 并完成签名。\n请完全退出 LiveContainer 后重新打开，新版本才会加载。", release[@"version"]]];
-            } else {
-                NSString *reason = signError.localizedDescription ?: @"当前环境没有可用的 LC 签名接口";
-                [strongSelf finishProgress:progress
-                                        title:@"已替换，需手动签名"
-                                      message:[NSString stringWithFormat:@"新版本 v%@ 已替换到 Tweaks 目录，但自动签名没有完成：\n%@\n\n请在 LiveContainer → Tweaks 页面找到 LCSwitcher，点右上角签名按钮重新签名，然后完全退出并重开 LC。\n旧版本备份：%@", release[@"version"], reason, backupText]];
-            }
+            [strongSelf finishProgress:progress
+                                    title:@"更新完成"
+                                  message:[NSString stringWithFormat:@"已更新到 v%@ 并完成签名。\n请完全退出 LiveContainer 后重新打开，新版本才会加载。", release[@"version"]]];
         });
     };
 
     if (!signerReady) {
         NSError *error = [NSError errorWithDomain:@"LCSwitcher.Update" code:1 userInfo:@{NSLocalizedDescriptionKey: @"当前环境没有可用的 LC 签名接口"}];
-        replaceAndFinish(NO, error);
+        finishInstall(NO, error);
         return;
     }
 
@@ -3249,13 +3241,13 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
                     verified = checkSignature(temporary.fileSystemRepresentation);
                 }
             }
-            replaceAndFinish(verified, signError);
+            finishInstall(verified, signError);
         });
     };
 
     if (!utils || ![utils respondsToSelector:signSelector]) {
         NSError *error = [NSError errorWithDomain:@"LCSwitcher.Update" code:1 userInfo:@{NSLocalizedDescriptionKey: @"当前 LC 未提供 ZSign 签名接口"}];
-        replaceAndFinish(NO, error);
+        finishInstall(NO, error);
         return;
     }
 
@@ -3267,7 +3259,7 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
             });
     } @catch (NSException *exception) {
         NSError *error = [NSError errorWithDomain:@"LCSwitcher.Update" code:2 userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"签名接口异常"}];
-        replaceAndFinish(NO, error);
+        finishInstall(NO, error);
     }
 }
 
