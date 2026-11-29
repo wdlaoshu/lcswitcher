@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.3.12"
+#define LCSWITCHER_VERSION "1.4.0"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -39,6 +39,41 @@ static void LCSavePersistedMultitaskFullscreen(BOOL enabled) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setBool:enabled forKey:LCSwitcherMultitaskFullscreenKey];
     [defaults synchronize];
+}
+
+static NSString *const LCSwitcherMultitaskBlocklistKey = @"LCSwitcher_MultitaskBlocklist";
+static NSString *const LCSwitcherMultitaskBlocklistDidChangeNotification = @"LCSwitcherMultitaskBlocklistDidChangeNotification";
+
+static NSMutableDictionary<NSString *, NSNumber *> *LCBlocklistMap(void) {
+    id obj = [[NSUserDefaults standardUserDefaults] dictionaryForKey:LCSwitcherMultitaskBlocklistKey];
+    if (![obj isKindOfClass:[NSDictionary class]]) return [NSMutableDictionary dictionary];
+    return [obj mutableCopy];
+}
+
+static BOOL LCIsFolderMultitaskBlocked(NSString *folderName) {
+    if (!folderName.length) return NO;
+    NSMutableDictionary<NSString *, NSNumber *> *map = LCBlocklistMap();
+    return map[folderName] != nil;
+}
+
+static NSInteger LCBlocklistCount(void) {
+    NSMutableDictionary<NSString *, NSNumber *> *map = LCBlocklistMap();
+    return (NSInteger)map.count;
+}
+
+static void LCSetFolderMultitaskBlocked(NSString *folderName, NSString *appPath, BOOL blocked) {
+    (void)appPath;
+    if (!folderName.length) return;
+    NSMutableDictionary<NSString *, NSNumber *> *map = LCBlocklistMap();
+    if (blocked) {
+        map[folderName] = @YES;
+    } else {
+        [map removeObjectForKey:folderName];
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:map forKey:LCSwitcherMultitaskBlocklistKey];
+    [defaults synchronize];
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCSwitcherMultitaskBlocklistDidChangeNotification object:nil];
 }
 
 // MARK: - 私有接口声明
@@ -3270,6 +3305,73 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
 @interface LCSwitcherSettingsViewController : UITableViewController
 @end
 
+// MARK: - 多任务屏蔽列表
+
+@interface LCSwitcherBlocklistViewController : UITableViewController
+@end
+
+@implementation LCSwitcherBlocklistViewController {
+    NSArray<LCSwitcherAppInfo *> *_apps;
+}
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"多任务屏蔽";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"完成"
+                                                                              style:UIBarButtonItemStyleDone
+                                                                             target:self
+                                                                             action:@selector(handleDone)];
+    _apps = [LCSwitcher scanInstalledApps];
+}
+
+- (void)handleDone {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)_apps.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return @"选择要屏蔽多任务的应用";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"被屏蔽的应用不会出现在多任务抽屉；从 LiveContainer 主列表启动时会改为单任务（需重启 LC 生效）。已在多任务中运行的应用会保留到关闭为止。";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"blocklist-cell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"blocklist-cell"];
+    }
+    LCSwitcherAppInfo *app = _apps[indexPath.row];
+    cell.textLabel.text = app.name;
+    cell.detailTextLabel.text = app.bundleId.length ? app.bundleId : app.folderName;
+    cell.imageView.image = app.icon ?: [UIImage systemImageNamed:@"app"];
+    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    cell.accessoryType = LCIsFolderMultitaskBlocked(app.folderName) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    LCSwitcherAppInfo *app = _apps[indexPath.row];
+    BOOL blocked = !LCIsFolderMultitaskBlocked(app.folderName);
+    LCSetFolderMultitaskBlocked(app.folderName, app.appPath, blocked);
+    [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+@end
+
 static void LCReleaseModalHostWindowIfUnused(void);
 
 @implementation LCSwitcherSettingsViewController {
@@ -3304,6 +3406,13 @@ static void LCReleaseModalHostWindowIfUnused(void);
     _showAppNames = LCSharedShowAppNames();
     _showHiddenApps = LCSharedShowHiddenApps();
     self.tableView.allowsSelection = NO;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (self.isViewLoaded) {
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 
 - (void)handleDone {
@@ -3352,7 +3461,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -3369,6 +3478,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     if (section == 0) return @"手势与液态边框";
     if (section == 1) return @"抽屉网格布局";
     if (section == 2) return @"单开模式";
+    if (section == 3) return @"多任务屏蔽";
     return @"版本与更新";
 }
 
@@ -3381,6 +3491,9 @@ static void LCReleaseModalHostWindowIfUnused(void);
     }
     if (section == 2) {
         return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
+    }
+    if (section == 3) {
+        return @"屏蔽的应用不会出现在多任务抽屉；在 LiveContainer 主列表启动时改为单任务。修改主列表行为需重启 LC 生效。";
     }
     return @"自动检查更新每 6 小时执行一次；更新会下载并替换当前插件，完全退出 LiveContainer 后重新打开生效。";
 }
@@ -3488,6 +3601,14 @@ static void LCReleaseModalHostWindowIfUnused(void);
         sw.on = _defaultFollowRotate;
         [sw addTarget:self action:@selector(handleRotateDefaultChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
+    } else if (indexPath.section == 3) {
+        cell.textLabel.text = [NSString stringWithFormat:@"屏蔽应用（%ld）", (long)LCBlocklistCount()];
+        UIButton *manageButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [manageButton setTitle:@"管理" forState:UIControlStateNormal];
+        manageButton.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        [manageButton addTarget:self action:@selector(handleManageBlocklistTapped) forControlEvents:UIControlEventTouchUpInside];
+        [manageButton sizeToFit];
+        cell.accessoryView = manageButton;
     } else {
         cell.textLabel.text = [NSString stringWithFormat:@"当前版本 v%@", LCSwitcherVersionString];
         UIButton *checkButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -3501,6 +3622,13 @@ static void LCReleaseModalHostWindowIfUnused(void);
     }
 
     return cell;
+}
+
+- (void)handleManageBlocklistTapped {
+    LCSwitcherBlocklistViewController *vc = [[LCSwitcherBlocklistViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)handleGridColumnsChanged:(UISegmentedControl *)seg {
@@ -3826,6 +3954,10 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(reloadSharedConfig)
                                                  name:LCSwitcherConfigDidChangeNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(refreshAppList)
+                                                 name:LCSwitcherMultitaskBlocklistDidChangeNotification
                                                object:nil];
 
     [self setupComponents];
@@ -4315,6 +4447,19 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             }
         }
     }
+    if (gIsMultitaskHostMode) {
+        // 屏蔽应用不出现在多任务抽屉；正在多任务运行的保留到关闭为止，避免窗口失联。
+        NSMutableArray<LCSwitcherAppInfo *> *visibleApps = [NSMutableArray arrayWithCapacity:apps.count];
+        for (LCSwitcherAppInfo *candidate in apps) {
+            if (LCIsFolderMultitaskBlocked(candidate.folderName) &&
+                ![runningUUIDs containsObject:candidate.dataUUID ?: @""]) {
+                continue;
+            }
+            [visibleApps addObject:candidate];
+        }
+        apps = visibleApps;
+    }
+
     [self.drawerView setAutoRotateRowHidden:gIsMultitaskHostMode];
     [self.drawerView setAutoRotateEnabled:LCLoadForceAutoRotateForFolder(runningFolder)];
     CGFloat currentScale = LCLoadScreenScaleForFolder(runningFolder);
@@ -4513,6 +4658,16 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
 }
 
 - (void)handleAppSelected:(LCSwitcherAppInfo *)app {
+    if (gIsMultitaskHostMode && LCIsFolderMultitaskBlocked(app.folderName)) {
+        [self setDrawerOpen:NO animated:YES];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已屏蔽多任务"
+                                                                       message:@"该应用已被加入多任务屏蔽列表。请从 LiveContainer 主列表单开启动，或在设置 → 多任务屏蔽中移出。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        UIViewController *presenter = LCTopMostPresenterViewController();
+        [presenter presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     if (!gIsMultitaskHostMode) {
         NSString *runningFolder = [LCSwitcher currentGuestFolderName];
         if (runningFolder.length && [app.folderName isEqualToString:runningFolder]) {
@@ -6084,11 +6239,46 @@ static void hook_Window_didAddSubview(UIWindow *self, SEL _cmd, UIView *subview)
     }
 }
 
+// 屏蔽列表在 LC 原生列表启动时也要生效：hook LCAppInfo 的 multitaskSpecified getter，
+// 屏蔽中的应用一律返回 MultitaskSpecifiedNo，让 LC 自己走单任务启动。
+static IMP gLCOriginalMultitaskSpecifiedIMP = NULL;
+
+static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
+    NSString *folder = nil;
+    @try {
+        folder = [self valueForKey:@"relativeBundlePath"];
+        if (![folder isKindOfClass:[NSString class]] || !folder.length) {
+            folder = [self valueForKey:@"bundlePath"];
+        }
+    } @catch (__unused NSException *e) {}
+    if ([folder isKindOfClass:[NSString class]] && folder.length) {
+        if (LCIsFolderMultitaskBlocked(folder.lastPathComponent)) {
+            return 1; // MultitaskSpecifiedNo
+        }
+    }
+    if (gLCOriginalMultitaskSpecifiedIMP) {
+        return ((NSInteger (*)(id, SEL))gLCOriginalMultitaskSpecifiedIMP)(self, _cmd);
+    }
+    return 0;
+}
+
+static void LCInstallMultitaskBlocklistHooksIfNeeded(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = LCFindHostClass(@"LCAppInfo");
+    SEL sel = NSSelectorFromString(@"multitaskSpecified");
+    Method method = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!method) return;
+    installed = YES;
+    gLCOriginalMultitaskSpecifiedIMP = method_setImplementation(method, (IMP)LCHookedMultitaskSpecified);
+}
+
 static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
     if (LCIsMultitaskExtensionProcess()) return;
     if ([LCSwitcher isContainerGuestRunning]) return;
     if (!LCIsLiveContainerHostProcess()) return;
     if (gMultitaskHooksInstalled) return;
+    LCInstallMultitaskBlocklistHooksIfNeeded();
     gMultitaskHooksInstalled = YES;
 
     // 仅给 UIWindow 自身添加 didAddSubview:，第一时间拦截原版 Dock 浮层（不修改 UIView 基类）
