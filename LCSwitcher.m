@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.3.8"
+#define LCSWITCHER_VERSION "1.3.9"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 
@@ -52,6 +52,7 @@ static BOOL gIsApplyingWindowScale = NO;
 static BOOL gIsMultitaskHostMode = NO;
 static BOOL gMultitaskHooksInstalled = NO;
 static void LCHideLCMultitaskDockWindow(id dockMgr);
+static void LCStopHostMultitaskPiPIfNeeded(void);
 
 static BOOL LCIsMultitaskExtensionProcess(void) {
     const char *exePath = _dyld_get_image_name(0);
@@ -4355,6 +4356,8 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
         [LCSwitcher presentTransitionAndReturnHomeWithCompletion:nil];
         return;
     }
+    // 先结束 PiP，避免子进程被终止后系统留下一个黑屏 PiP 浮窗
+    LCStopHostMultitaskPiPIfNeeded();
     id gnoix = LCGnoixBridge();
     if (gnoix) {
         SEL termAllSel = NSSelectorFromString(@"terminateAllSessions");
@@ -5729,6 +5732,37 @@ static void LCHideNativeMultitaskSidebarView(UIView *view) {
     view.userInteractionEnabled = NO;
 }
 
+static void LCStopHostMultitaskPiPIfNeeded(void) {
+    id gnoix = LCGnoixBridge();
+    if (gnoix) {
+        BOOL inPiP = NO;
+        @try { inPiP = [[gnoix valueForKey:@"isFocusedInPiP"] boolValue]; } @catch (__unused NSException *e) {}
+        if (inPiP) {
+            SEL stopSel = NSSelectorFromString(@"stopFocusedPiP");
+            if (![gnoix respondsToSelector:stopSel]) stopSel = NSSelectorFromString(@"stopPiP");
+            if (![gnoix respondsToSelector:stopSel]) stopSel = NSSelectorFromString(@"endFocusedPiP");
+            if (![gnoix respondsToSelector:stopSel]) stopSel = NSSelectorFromString(@"toggleFocusedPiP");
+            if ([gnoix respondsToSelector:stopSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(gnoix, stopSel);
+            }
+        }
+        return;
+    }
+
+    Class pipCls = LCFindHostClass(@"PiPManager");
+    if (pipCls && [pipCls respondsToSelector:@selector(shared)]) {
+        id pipMgr = [pipCls valueForKey:@"shared"];
+        BOOL active = NO;
+        @try { active = [[pipMgr valueForKey:@"isPiP"] boolValue]; } @catch (__unused NSException *e) {}
+        if (active) {
+            SEL stopSel = NSSelectorFromString(@"stopPiP");
+            if ([pipMgr respondsToSelector:stopSel]) {
+                [pipMgr performSelector:stopSel];
+            }
+        }
+    }
+}
+
 static void LCActivateMultitaskHostSwitcherIfNeeded(BOOL active) {
     if (active) {
         if (!gIsMultitaskHostMode) {
@@ -5744,6 +5778,8 @@ static void LCActivateMultitaskHostSwitcherIfNeeded(BOOL active) {
         }
     } else if (gIsMultitaskHostMode && ![LCSwitcher isContainerGuestRunning]) {
         gIsMultitaskHostMode = NO;
+        // 所有多任务子进程都结束后，LC 原生 PiP 可能还挂着一个没有内容的黑窗，这里一并收掉。
+        LCStopHostMultitaskPiPIfNeeded();
         LCSwitcher *mgr = [LCSwitcher sharedManager];
         if (mgr.overlayController.isDrawerOpen) {
             [mgr.overlayController setDrawerOpen:NO animated:NO];
@@ -5966,7 +6002,15 @@ static BOOL LCIsHostCurrentlyMultitasking(id *outDockMgr) {
     }
     if (outDockMgr) *outDockMgr = dockMgr;
 
-    // 1. 检查 @objc public var windowHostingView (VirtualWindowsHostView) 是否有运行中的多任务子窗口
+    // 1. MultitaskManager.isMultitasking() 以 usingMultitaskContainers 计数为准，
+    // 比 windowHostingView 里可能残留的已关闭子视图更可靠；有它就以它为准。
+    SEL isMultiSel = NSSelectorFromString(@"isMultitasking");
+    if (multitaskMgrCls && [multitaskMgrCls respondsToSelector:isMultiSel]) {
+        BOOL (*fn)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+        return fn(multitaskMgrCls, isMultiSel);
+    }
+
+    // 2. 旧版 LC 没有该 class method 时，退回检查 windowHostingView
     if (dockMgr) {
         @try {
             UIView *hostView = [dockMgr valueForKey:@"windowHostingView"];
@@ -5974,15 +6018,6 @@ static BOOL LCIsHostCurrentlyMultitasking(id *outDockMgr) {
                 return YES;
             }
         } @catch (__unused NSException *e) {}
-    }
-
-    // 2. 检查 @objc class func MultitaskManager.isMultitasking()
-    SEL isMultiSel = NSSelectorFromString(@"isMultitasking");
-    if (multitaskMgrCls && [multitaskMgrCls respondsToSelector:isMultiSel]) {
-        BOOL (*fn)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
-        if (fn(multitaskMgrCls, isMultiSel)) {
-            return YES;
-        }
     }
 
     return NO;
@@ -6053,6 +6088,24 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
         }
     }];
 
+    NSNotificationCenter *updateCenter = [NSNotificationCenter defaultCenter];
+    [updateCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+                              object:nil
+                               queue:[NSOperationQueue mainQueue]
+                          usingBlock:^(__unused NSNotification *note) {
+        if (LCIsMultitaskExtensionProcess() || [LCSwitcher isContainerGuestRunning]) return;
+        if (!LCIsHostCurrentlyMultitasking(NULL)) {
+            LCStopHostMultitaskPiPIfNeeded();
+        }
+    }];
+    [updateCenter addObserverForName:UIApplicationWillTerminateNotification
+                              object:nil
+                               queue:[NSOperationQueue mainQueue]
+                          usingBlock:^(__unused NSNotification *note) {
+        if (LCIsMultitaskExtensionProcess() || [LCSwitcher isContainerGuestRunning]) return;
+        LCStopHostMultitaskPiPIfNeeded();
+    }];
+
     // 延时 0.8 秒待宿主就绪后启动 0.15s 轻量级多任务状态同步
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         static NSTimer *sHostMultitaskSyncTimer = nil;
@@ -6072,19 +6125,46 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
             if (hasMultitask) {
                 LCHideLCMultitaskDockWindow(dockMgr);
                 LCActivateMultitaskHostSwitcherIfNeeded(YES);
-                // 若当前处于全局完全全屏（isCollapsed），新拉起的子进程也自动进入最大化完全全屏
+                // 全局完全全屏（isCollapsed）时所有子进程最大化；
+                // 另外尊重 LC 原生「默认最大化窗口」设置（LCLaunchMultitaskMaximized）：
+                // 新拉起的子进程只自动最大化一次，用户手动还原后不再强行干预。
                 BOOL collapsed = NO;
                 @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
-                if (collapsed) {
+
+                NSUserDefaults *lcDefaults = [NSUserDefaults standardUserDefaults];
+                if ([NSUserDefaults respondsToSelector:NSSelectorFromString(@"lcUserDefaults")]) {
+                    id candidate = [NSUserDefaults performSelector:NSSelectorFromString(@"lcUserDefaults")];
+                    if ([candidate isKindOfClass:[NSUserDefaults class]]) {
+                        lcDefaults = (NSUserDefaults *)candidate;
+                    }
+                }
+                BOOL defaultMax = [[NSUserDefaults standardUserDefaults] boolForKey:@"LCLaunchMultitaskMaximized"] ||
+                                  [lcDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+
+                if (collapsed || defaultMax) {
+                    static NSMutableSet<NSString *> *sDefaultMaximizedUUIDs = nil;
+                    if (!sDefaultMaximizedUUIDs) sDefaultMaximizedUUIDs = [NSMutableSet set];
+                    NSMutableSet<NSString *> *currentUUIDs = [NSMutableSet set];
                     LCSwitcher *mgr = [LCSwitcher sharedManager];
                     for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
                         @try {
+                            NSString *uuid = [dvc valueForKey:@"dataUUID"];
+                            if (uuid.length) [currentUUIDs addObject:uuid];
                             BOOL isMax = [[dvc valueForKey:@"isMaximized"] boolValue];
-                            if (!isMax && [dvc respondsToSelector:NSSelectorFromString(@"maximizeWindow")]) {
+                            BOOL shouldMaximize = collapsed ||
+                                (defaultMax && uuid.length > 0 && ![sDefaultMaximizedUUIDs containsObject:uuid]);
+                            if (!isMax && shouldMaximize && [dvc respondsToSelector:NSSelectorFromString(@"maximizeWindow")]) {
                                 [dvc performSelector:NSSelectorFromString(@"maximizeWindow")];
+                                BOOL nowMax = [[dvc valueForKey:@"isMaximized"] boolValue];
+                                if (defaultMax && uuid.length > 0 && nowMax) {
+                                    [sDefaultMaximizedUUIDs addObject:uuid];
+                                }
+                            } else if (defaultMax && isMax && uuid.length > 0) {
+                                [sDefaultMaximizedUUIDs addObject:uuid];
                             }
                         } @catch (__unused NSException *e) {}
                     }
+                    [sDefaultMaximizedUUIDs intersectSet:currentUUIDs];
                 }
             } else if (gIsMultitaskHostMode) {
                 LCActivateMultitaskHostSwitcherIfNeeded(NO);
