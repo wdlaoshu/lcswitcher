@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.0"
+#define LCSWITCHER_VERSION "1.4.1"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -60,6 +60,8 @@ static NSInteger LCBlocklistCount(void) {
     NSMutableDictionary<NSString *, NSNumber *> *map = LCBlocklistMap();
     return (NSInteger)map.count;
 }
+
+static void LCInstallMultitaskBlocklistHooksIfNeeded(void);
 
 static void LCSetFolderMultitaskBlocked(NSString *folderName, NSString *appPath, BOOL blocked) {
     (void)appPath;
@@ -3345,7 +3347,7 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"被屏蔽的应用不会出现在多任务抽屉；从 LiveContainer 主列表启动时会改为单任务（需重启 LC 生效）。已在多任务中运行的应用会保留到关闭为止。";
+    return @"被屏蔽的应用不会出现在多任务抽屉；从 LiveContainer 主列表启动会强制单任务，若当前有多任务窗口会先确认关闭。已在多任务中运行的应用请先关闭，否则再次启动只会切回旧窗口。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -3493,7 +3495,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
         return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
     }
     if (section == 3) {
-        return @"屏蔽的应用不会出现在多任务抽屉；在 LiveContainer 主列表启动时改为单任务。修改主列表行为需重启 LC 生效。";
+        return @"屏蔽的应用不会出现在多任务抽屉；从 LiveContainer 主列表启动会强制单任务，若当前有多任务窗口会先确认关闭。";
     }
     return @"自动检查更新每 6 小时执行一次；更新会下载并替换当前插件，完全退出 LiveContainer 后重新打开生效。";
 }
@@ -4409,6 +4411,9 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
 }
 
 - (void)refreshAppList {
+    if (LCIsLiveContainerHostProcess()) {
+        LCInstallMultitaskBlocklistHooksIfNeeded();
+    }
     NSArray<LCSwitcherAppInfo *> *apps = [LCSwitcher scanInstalledApps];
     NSString *runningFolder = [LCSwitcher currentGuestFolderName];
     NSString *foregroundUUID = nil;
@@ -6239,9 +6244,15 @@ static void hook_Window_didAddSubview(UIWindow *self, SEL _cmd, UIView *subview)
     }
 }
 
-// 屏蔽列表在 LC 原生列表启动时也要生效：hook LCAppInfo 的 multitaskSpecified getter，
-// 屏蔽中的应用一律返回 MultitaskSpecifiedNo，让 LC 自己走单任务启动。
+// 屏蔽列表在 LC 原生列表启动时也要生效。
+// 1) hook LCAppInfo.multitaskSpecified getter：模型初始化时读取，返回 No（重启 LC 后最干净）。
+// 2) 模型已缓存 .default/多开时，hook LCUtils.launchMultitaskGuestApp: 兜底拦截：
+//    没有多任务窗口时直接改走单任务；有窗口时让用户确认后关闭多任务再单开，
+//    绝不静默把应用又开成原生多任务。
 static IMP gLCOriginalMultitaskSpecifiedIMP = NULL;
+static IMP gLCOriginalLaunchMultitaskGuestIMP = NULL;
+static BOOL gLCBlocklistAppInfoHookInstalled = NO;
+static BOOL gLCBlocklistLaunchHookInstalled = NO;
 
 static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
     NSString *folder = nil;
@@ -6262,15 +6273,92 @@ static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
     return 0;
 }
 
+static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError *)) {
+    Class shared = LCFindHostClass(@"LCSharedUtils");
+    SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
+    BOOL launched = NO;
+    if (shared && [shared respondsToSelector:classicSel]) {
+        launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, 0);
+    }
+    if (completion) {
+        completion(nil, launched ? nil : [NSError errorWithDomain:@"LCSwitcher.Blocklist"
+                                                            code:1
+                                                        userInfo:@{NSLocalizedDescriptionKey: @"该应用已加入多任务屏蔽，但当前无法切换到单任务启动。"}]);
+    }
+}
+
+static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *displayName, id completion) {
+    NSString *selected = [[NSUserDefaults standardUserDefaults] stringForKey:@"selected"];
+    NSString *folder = [selected isKindOfClass:[NSString class]] ? selected.lastPathComponent : nil;
+    if (!folder.length || !LCIsFolderMultitaskBlocked(folder)) {
+        if (gLCOriginalLaunchMultitaskGuestIMP) {
+            ((void (*)(id, SEL, NSString *, id))gLCOriginalLaunchMultitaskGuestIMP)(self, _cmd, displayName, completion);
+        }
+        return;
+    }
+
+    void (^callback)(NSNumber *, NSError *) = completion;
+    Class mmCls = LCFindHostClass(@"MultitaskManager");
+    SEL isMtSel = NSSelectorFromString(@"isMultitasking");
+    BOOL multitasking = mmCls && [mmCls respondsToSelector:isMtSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(mmCls, isMtSel);
+
+    if (!multitasking) {
+        LCLaunchBlockedAppSingleTask(callback);
+        return;
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已屏蔽多任务"
+                                                                       message:@"该应用已加入多任务屏蔽。单开启动会关闭当前所有多任务窗口，是否继续？"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        __block BOOL handled = NO;
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
+            if (handled) return;
+            handled = YES;
+            if (callback) callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
+                                                           code:2
+                                                       userInfo:@{NSLocalizedDescriptionKey: @"已取消启动。"}]);
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"关闭多任务并单开" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+            if (handled) return;
+            handled = YES;
+            LCSwitcher *manager = [LCSwitcher sharedManager];
+            [manager.overlayController closeAllMultitaskProcesses];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCLaunchBlockedAppSingleTask(callback);
+            });
+        }]];
+        UIViewController *presenter = LCTopMostPresenterViewController();
+        if (presenter) {
+            [presenter presentViewController:alert animated:YES completion:nil];
+        } else if (callback) {
+            callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
+                                             code:3
+                                         userInfo:@{NSLocalizedDescriptionKey: @"无法显示单开确认框，请从 LC 主列表重试。"}]);
+        }
+    });
+}
+
 static void LCInstallMultitaskBlocklistHooksIfNeeded(void) {
-    static BOOL installed = NO;
-    if (installed) return;
-    Class cls = LCFindHostClass(@"LCAppInfo");
-    SEL sel = NSSelectorFromString(@"multitaskSpecified");
-    Method method = cls ? class_getInstanceMethod(cls, sel) : NULL;
-    if (!method) return;
-    installed = YES;
-    gLCOriginalMultitaskSpecifiedIMP = method_setImplementation(method, (IMP)LCHookedMultitaskSpecified);
+    if (!gLCBlocklistAppInfoHookInstalled) {
+        Class cls = LCFindHostClass(@"LCAppInfo");
+        SEL sel = NSSelectorFromString(@"multitaskSpecified");
+        Method method = cls ? class_getInstanceMethod(cls, sel) : NULL;
+        if (method) {
+            gLCOriginalMultitaskSpecifiedIMP = method_setImplementation(method, (IMP)LCHookedMultitaskSpecified);
+            gLCBlocklistAppInfoHookInstalled = YES;
+        }
+    }
+    if (!gLCBlocklistLaunchHookInstalled) {
+        Class utils = LCFindHostClass(@"LCUtils");
+        SEL sel = NSSelectorFromString(@"launchMultitaskGuestApp:completionHandler:");
+        Method method = utils ? class_getClassMethod(utils, sel) : NULL;
+        if (method) {
+            gLCOriginalLaunchMultitaskGuestIMP = method_setImplementation(method, (IMP)LCHookedLaunchMultitaskGuestApp);
+            gLCBlocklistLaunchHookInstalled = YES;
+        }
+    }
 }
 
 static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
