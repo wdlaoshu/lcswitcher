@@ -2184,11 +2184,30 @@ static void LCAddHiddenAppBadge(UIView *hostView, UIView *iconView, CGFloat chip
         [sub removeFromSuperview];
     }
 
-    // 排序优先级（参考 LCGridLayout）：前台运行 → 后台运行 → 用户置顶收藏 → 其余应用
+    // 隐藏应用过滤：开启「显示隐藏应用」时全部显示；
+    // 关闭时仍保留正在运行（前台/后台）的隐藏应用，避免切走后无法切回。
+    const BOOL showHiddenApps = LCSharedShowHiddenApps();
+    NSMutableArray<LCSwitcherAppInfo *> *visibleApps = [NSMutableArray arrayWithCapacity:apps.count];
+    for (LCSwitcherAppInfo *candidate in apps) {
+        if (candidate.isHidden && !showHiddenApps) {
+            BOOL hiddenIsRunning = NO;
+            if (gIsMultitaskHostMode) {
+                hiddenIsRunning = (foregroundUUID.length > 0 && [candidate.dataUUID isEqualToString:foregroundUUID]) ||
+                                  (candidate.dataUUID.length > 0 && [runningUUIDs containsObject:candidate.dataUUID]);
+            } else {
+                hiddenIsRunning = runningFolder.length > 0 && [candidate.folderName isEqualToString:runningFolder];
+            }
+            if (!hiddenIsRunning) continue;
+        }
+        [visibleApps addObject:candidate];
+    }
+
+    // 排序优先级（参考 LCGridLayout）：前台运行 → 后台运行 → 用户置顶收藏 → 其余应用；
+    // 同一优先级内按名称做确定性兜底，避免 comparator 返回 NSOrderedSame 时顺序随机。
     NSArray<NSString *> *pinnedFolders = LCSharedPinnedFolders();
-    NSArray<LCSwitcherAppInfo *> *orderedApps = apps;
-    if (apps.count > 1) {
-        orderedApps = [apps sortedArrayUsingComparator:^NSComparisonResult(LCSwitcherAppInfo *a, LCSwitcherAppInfo *b) {
+    NSArray<LCSwitcherAppInfo *> *orderedApps = visibleApps;
+    if (visibleApps.count > 1) {
+        orderedApps = [visibleApps sortedArrayUsingComparator:^NSComparisonResult(LCSwitcherAppInfo *a, LCSwitcherAppInfo *b) {
             int rankA = 3;
             int rankB = 3;
             if (gIsMultitaskHostMode) {
@@ -2212,7 +2231,9 @@ static void LCAddHiddenAppBadge(UIView *hostView, UIView *iconView, CGFloat chip
                 NSUInteger idxB = [pinnedFolders indexOfObject:b.folderName];
                 if (idxA != idxB) return idxA < idxB ? NSOrderedAscending : NSOrderedDescending;
             }
-            return NSOrderedSame;
+            NSComparisonResult nameResult = [(a.name ?: @"") localizedStandardCompare:(b.name ?: @"")];
+            if (nameResult != NSOrderedSame) return nameResult;
+            return [(a.folderName ?: @"") compare:(b.folderName ?: @"")];
         }];
     }
 
@@ -2690,7 +2711,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
         return @"单任务与多任务实时共用；按住液态边框 0.5 秒可上下拖动或左右换边。";
     }
     if (section == 1) {
-        return @"支持列表与 3/4/5 列切换、隐藏应用名与显示隐藏应用；抽屉内长按应用可直接关闭对应进程。";
+        return @"支持列表与 3/4/5 列切换、隐藏应用名与显示隐藏应用；关闭显示时，正在运行的隐藏应用仍会保留。抽屉内长按应用可直接关闭对应进程。";
     }
     return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
 }
@@ -4023,7 +4044,6 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     if (!items.count) return @[];
 
     NSMutableArray<LCSwitcherAppInfo *> *results = [NSMutableArray array];
-    BOOL showHiddenApps = LCSharedShowHiddenApps();
 
     for (NSString *item in items) {
         NSString *fullPath = [appsDir stringByAppendingPathComponent:item];
@@ -4046,12 +4066,10 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
         id lcInfoObj = [NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath];
         NSDictionary *lcInfo = [lcInfoObj isKindOfClass:[NSDictionary class]] ? lcInfoObj : @{};
 
-        // LiveContainer/Gnoix 的「隐藏应用」开关写在 LCAppInfo.plist 的 isHidden，
-        // 默认与原版列表一致（不显示）；用户可在设置里打开「显示隐藏应用」。
+        // LiveContainer/Gnoix 的「隐藏应用」开关写在 LCAppInfo.plist 的 isHidden。
+        // 这里只记录标记，是否显示交由抽屉处理：关闭「显示隐藏应用」时，
+        // 仍需保留正在运行的隐藏应用，否则切走后无法再切回来。
         BOOL isHiddenApp = [lcInfo[@"isHidden"] boolValue];
-        if (isHiddenApp && !showHiddenApps) {
-            continue;
-        }
 
         NSString *name = plist[@"CFBundleDisplayName"] ?: plist[@"CFBundleName"] ?: [item stringByReplacingOccurrencesOfString:@".app" withString:@""];
         NSString *bundleId = plist[@"CFBundleIdentifier"] ?: @"";
