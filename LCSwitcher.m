@@ -25,9 +25,21 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.3.10"
+#define LCSWITCHER_VERSION "1.3.11"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
+static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
+static NSTimeInterval gLCFullscreenSyncAt = 0.0;
+
+static BOOL LCLoadPersistedMultitaskFullscreen(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:LCSwitcherMultitaskFullscreenKey];
+}
+
+static void LCSavePersistedMultitaskFullscreen(BOOL enabled) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:enabled forKey:LCSwitcherMultitaskFullscreenKey];
+    [defaults synchronize];
+}
 
 // MARK: - 私有接口声明
 
@@ -3766,6 +3778,8 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
 - (void)resetInactivityTimer;
 - (void)updateLayoutForCanvasSize:(CGSize)size;
+- (BOOL)isActiveMultitaskTrueFullscreen;
+- (BOOL)toggleActiveMultitaskTrueFullscreen;
 
 @end
 
@@ -4457,6 +4471,8 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             ((void (*)(id, SEL))objc_msgSend)(gnoix, toggleSel);
             BOOL nowMax = NO;
             @try { nowMax = [[gnoix valueForKey:@"isFocusedMaximized"] boolValue]; } @catch (__unused NSException *e) {}
+            LCSavePersistedMultitaskFullscreen(nowMax);
+            gLCFullscreenSyncAt = [NSDate date].timeIntervalSince1970;
             return nowMax;
         }
     }
@@ -4483,6 +4499,9 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             } @catch (__unused NSException *e) {}
         }
     }
+
+    LCSavePersistedMultitaskFullscreen(targetCollapsed);
+    gLCFullscreenSyncAt = [NSDate date].timeIntervalSince1970;
 
     SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
     if ([dockMgr respondsToSelector:toggleSel]) {
@@ -6146,8 +6165,27 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                 // 全局完全全屏（isCollapsed）时所有子进程最大化；
                 // 另外尊重 LC 原生「默认最大化窗口」设置（LCLaunchMultitaskMaximized）：
                 // 新拉起的子进程只自动最大化一次，用户手动还原后不再强行干预。
+                LCSwitcher *hostManager = [LCSwitcher sharedManager];
                 BOOL collapsed = NO;
-                @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
+                BOOL collapsedReadOK = NO;
+                @try {
+                    collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue];
+                    collapsedReadOK = YES;
+                } @catch (__unused NSException *e) {}
+
+                // 持久化全屏：记住用户最后一次选择；重启 LC 或新开子进程后，
+                // 若 LC 把 isCollapsed 重置了，自动恢复一次，之后由用户手动切换。
+                NSTimeInterval fullscreenNow = [NSDate date].timeIntervalSince1970;
+                BOOL desiredFullscreen = LCLoadPersistedMultitaskFullscreen();
+                // Gnoix 的全屏状态是 isFocusedMaximized，不是 isCollapsed；这里只同步 LC 原生 dock。
+                if (!LCGnoixBridge() && collapsedReadOK && desiredFullscreen != collapsed &&
+                    fullscreenNow - gLCFullscreenSyncAt > 0.6 &&
+                    [hostManager.overlayController allActiveDecoratedSceneVCs].count > 0) {
+                    [hostManager.overlayController toggleActiveMultitaskTrueFullscreen];
+                    gLCFullscreenSyncAt = fullscreenNow;
+                    @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
+                    [hostManager.overlayController.drawerView setTrueFullscreenActive:collapsed];
+                }
 
                 NSUserDefaults *lcDefaults = [NSUserDefaults standardUserDefaults];
                 if ([NSUserDefaults respondsToSelector:NSSelectorFromString(@"lcUserDefaults")]) {
