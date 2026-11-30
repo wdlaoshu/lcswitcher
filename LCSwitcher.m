@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.10"
+#define LCSWITCHER_VERSION "1.4.11"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -3271,13 +3271,51 @@ static UIAlertAction *LCSwitcherUpdateOKAction(void) {
             completionDelivered = YES;
 
             if (!signedOK) {
-                [fileManager removeItemAtPath:stagingDirectory error:nil];
-                NSString *saved = [strongSelf saveDownloadedDataForManualInstall:data release:release];
-                NSString *path = saved ?: @"（保存失败，请直接到 Releases 下载）";
-                NSString *reason = signError.localizedDescription ?: @"当前环境没有可用的 LC 签名接口";
+                // 当前环境拿不到 ZSign 时，用户本来就要手动签名。
+                // 这里直接备份旧文件、删掉旧 dylib，把新版本放到 Tweaks 里，
+                // 避免 LC 导入时再报「已经存在同名项目」。
+                NSError *replaceError = nil;
+                NSString *backupPath = nil;
+                NSFileManager *fm = fileManager;
+                NSString *documents = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+                if (documents.length) {
+                    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+                    formatter.dateFormat = @"yyyyMMdd-HHmmss";
+                    NSString *stamp = [formatter stringFromDate:[NSDate date]];
+                    NSString *candidate = [documents stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"LCSwitcher_backup_%@.dylib", stamp]];
+                    if ([fm copyItemAtPath:destination toPath:candidate error:nil]) {
+                        backupPath = candidate;
+                    }
+                }
+
+                BOOL removed = [fm removeItemAtPath:destination error:&replaceError];
+                BOOL replaced = NO;
+                if (removed) {
+                    replaced = (rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) == 0);
+                    if (!replaced) {
+                        NSError *copyError = nil;
+                        replaced = [data writeToFile:destination options:NSDataWritingAtomic error:&copyError];
+                        if (!replaced) replaceError = copyError;
+                    }
+                }
+                [fm removeItemAtPath:stagingDirectory error:nil];
+
+                if (!replaced) {
+                    NSString *saved = [strongSelf saveDownloadedDataForManualInstall:data release:release];
+                    NSString *path = saved ?: @"（保存失败，请直接到 Releases 下载）";
+                    [strongSelf finishProgress:progress
+                                            title:@"替换失败，需要手动处理"
+                                          message:[NSString stringWithFormat:@"自动删除/替换旧插件失败：%@\n\n新版本已保存到：\n%@\n\n请到 LiveContainer → Tweaks 页面左滑删除旧的 LCSwitcher.dylib，再导入上面的文件并签名，然后完全退出重开 LC。", replaceError.localizedDescription ?: @"未知错误", path]];
+                    return;
+                }
+
+                NSString *backupText = backupPath.length
+                    ? [NSString stringWithFormat:@"旧版本已备份到：\n%@\n\n", backupPath]
+                    : @"";
                 [strongSelf finishProgress:progress
                                         title:@"需要手动签名"
-                                      message:[NSString stringWithFormat:@"%@\n\n新版本已保存到：\n%@\n\n请到 LiveContainer → Tweaks 页面：\n1. 左滑删除旧的 LCSwitcher.dylib（LC 不允许同名直接覆盖导入）\n2. 点右上角 + 导入上面的文件\n3. 点击签名按钮，然后完全退出并重开 LC\n\n旧版本未被替换，当前插件仍可正常使用。", reason, path]];
+                                      message:[NSString stringWithFormat:@"新版本已替换到 Tweaks，但当前环境没有自动签名。\n\n%@请打开 LiveContainer → Tweaks：\n1. 点击右上角签名按钮\n2. 选中 LCSwitcher.dylib 完成签名\n3. 完全退出并重新打开 LC\n\n签名完成前，新版本不会被加载。", backupText]];
                 return;
             }
 
