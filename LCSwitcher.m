@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.5"
+#define LCSWITCHER_VERSION "1.4.6"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -4776,8 +4776,10 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
     // 门禁 1：绝不在多任务子进程扩展 (.appex) 中运行
     if (LCIsMultitaskExtensionProcess()) return;
 
-    // 门禁 2：必须在沙盒客态运行环境下，或宿主多任务模式接管下
-    if (![self isContainerGuestRunning] && !gIsMultitaskHostMode) return;
+    // 单开模式完全交还给 LC 和 App：不挂微珠/抽屉，也不改旋转、缩放、全屏。
+    // 插件只在宿主多任务模式下接管。
+    if ([self isContainerGuestRunning]) return;
+    if (!gIsMultitaskHostMode) return;
 
     // 门禁 3：遵循用户单任务快捷切换开关设置 (默认开启)
     id enabledVal = [[NSUserDefaults standardUserDefaults] objectForKey:@"GnoixContainer_SingleTaskQuickSwitcher"];
