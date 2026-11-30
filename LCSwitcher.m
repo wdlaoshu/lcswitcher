@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.9"
+#define LCSWITCHER_VERSION "1.4.10"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -3811,6 +3811,34 @@ static UIViewController *LCEnsureTopLevelModalHostController(void) {
     return top;
 }
 
+// 启动确认框必须挂在 LC 自己的普通窗口上。
+// 不能用 LCEnsureTopLevelModalHostController：那会创建 UIWindowLevelAlert+80 的
+// 透明模态窗口并 makeKeyAndVisible，弹窗关掉后它仍然是 key window，
+// 触摸全被这层透明窗口吃掉，表现就是 LC 卡死。
+static UIViewController *LCLaunchAlertPresenterViewController(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        for (UIWindow *w in ws.windows) {
+            if (w.hidden || !w.rootViewController) continue;
+            if ([NSStringFromClass([w class]) isEqualToString:@"LCSwitcherOverlayWindow"]) continue;
+            if (gLCModalHostWindow && w == gLCModalHostWindow) continue;
+            if (w.isKeyWindow) {
+                fallback = w;
+                break;
+            }
+            if (!fallback) fallback = w;
+        }
+        if (fallback.isKeyWindow) break;
+    }
+    UIViewController *top = fallback.rootViewController;
+    while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+        top = top.presentedViewController;
+    }
+    return top;
+}
+
 static UIViewController *LCTopMostPresenterViewController(void) {
     UIViewController *modalRoot = LCEnsureTopLevelModalHostController();
     if (modalRoot) return modalRoot;
@@ -6421,7 +6449,7 @@ static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *display
                 });
             });
         }]];
-        UIViewController *presenter = LCTopMostPresenterViewController();
+        UIViewController *presenter = LCLaunchAlertPresenterViewController();
         if (presenter) {
             [presenter presentViewController:alert animated:YES completion:nil];
         } else if (callback) {
