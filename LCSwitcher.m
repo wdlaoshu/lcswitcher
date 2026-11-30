@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.6"
+#define LCSWITCHER_VERSION "1.4.7"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -95,6 +95,19 @@ static void LCSetFolderMultitaskBlocked(NSString *folderName, NSString *appPath,
     [sharedDefaults setObject:map forKey:LCSwitcherMultitaskBlocklistKey];
     [sharedDefaults synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:LCSwitcherMultitaskBlocklistDidChangeNotification object:nil];
+}
+
+// 拦截/取消启动时必须清掉 LC 的启动目标，否则下次冷启动 LC 会直接拉起这个应用。
+static void LCClearLaunchSelectionDefaults(void) {
+    NSArray<NSString *> *keys = @[@"selected", @"selectedContainer", @"lastLaunchDataUUID",
+                                  @"launchAppUrlScheme", @"GnoixContainerLaunchRequestID",
+                                  @"GnoixContainerLaunchRequestTime", @"GnoixSkipGuestLaunchOverlay"];
+    NSUserDefaults *standard = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in keys) [standard removeObjectForKey:key];
+    [standard synchronize];
+    NSUserDefaults *shared = LCBlocklistSharedDefaults();
+    for (NSString *key in keys) [shared removeObjectForKey:key];
+    [shared synchronize];
 }
 
 // MARK: - 私有接口声明
@@ -6296,14 +6309,17 @@ static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
     return 0;
 }
 
-static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError *)) {
+static void LCLaunchBlockedAppSingleTask(NSString *selectedPath, NSString *container,
+                                        void (^completion)(NSNumber *, NSError *)) {
+    if (![selectedPath isKindOfClass:[NSString class]]) selectedPath = @"";
+    if (![container isKindOfClass:[NSString class]]) container = @"";
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:selectedPath forKey:@"selected"];
+    [defaults setObject:container forKey:@"selectedContainer"];
+    [defaults synchronize];
+
     Class shared = LCFindHostClass(@"LCSharedUtils") ?: NSClassFromString(@"LCSharedUtils");
     BOOL launched = NO;
-    NSString *folder = [[NSUserDefaults standardUserDefaults] stringForKey:@"selected"];
-    NSString *container = [[NSUserDefaults standardUserDefaults] stringForKey:@"selectedContainer"];
-    if (![folder isKindOfClass:[NSString class]]) folder = @"";
-    if (![container isKindOfClass:[NSString class]]) container = @"";
-
     if (shared) {
         SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
         if ([shared respondsToSelector:classicSel]) {
@@ -6319,7 +6335,7 @@ static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError 
         if (!launched) {
             SEL urlSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
             if ([shared respondsToSelector:urlSel]) {
-                NSString *encoded = LCPercentEncodeQueryValue(folder);
+                NSString *encoded = LCPercentEncodeQueryValue(selectedPath);
                 NSString *encodedContainer = LCPercentEncodeQueryValue(container);
                 NSString *urlString = encodedContainer.length
                     ? [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@&container-folder-name=%@", encoded, encodedContainer]
@@ -6333,7 +6349,7 @@ static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError 
     }
 
     if (!launched) {
-        NSString *encoded = LCPercentEncodeQueryValue(folder);
+        NSString *encoded = LCPercentEncodeQueryValue(selectedPath);
         NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded]];
         if (url) {
             [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
@@ -6341,6 +6357,9 @@ static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError 
         }
     }
 
+    if (!launched) {
+        LCClearLaunchSelectionDefaults();
+    }
     if (completion) {
         completion(nil, launched ? nil : [NSError errorWithDomain:@"LCSwitcher.Blocklist"
                                                             code:1
@@ -6349,8 +6368,12 @@ static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError 
 }
 
 static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *displayName, id completion) {
-    NSString *selected = [[NSUserDefaults standardUserDefaults] stringForKey:@"selected"];
-    NSString *folder = [selected isKindOfClass:[NSString class]] ? selected.lastPathComponent : nil;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *selectedPath = [defaults stringForKey:@"selected"];
+    NSString *container = [defaults stringForKey:@"selectedContainer"];
+    if (![selectedPath isKindOfClass:[NSString class]]) selectedPath = @"";
+    if (![container isKindOfClass:[NSString class]]) container = @"";
+    NSString *folder = selectedPath.lastPathComponent;
     if (!folder.length || !LCIsFolderMultitaskBlocked(folder)) {
         if (gLCOriginalLaunchMultitaskGuestIMP) {
             ((void (*)(id, SEL, NSString *, id))gLCOriginalLaunchMultitaskGuestIMP)(self, _cmd, displayName, completion);
@@ -6359,13 +6382,16 @@ static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *display
     }
 
     void (^callback)(NSNumber *, NSError *) = completion;
+    // 先把 LC 的启动目标清掉：无论取消、确认还是失败，都不会在下次冷启动时自动拉起这个应用。
+    LCClearLaunchSelectionDefaults();
+
     Class mmCls = LCFindHostClass(@"MultitaskManager");
     SEL isMtSel = NSSelectorFromString(@"isMultitasking");
     BOOL multitasking = mmCls && [mmCls respondsToSelector:isMtSel] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(mmCls, isMtSel);
 
     if (!multitasking) {
-        LCLaunchBlockedAppSingleTask(callback);
+        LCLaunchBlockedAppSingleTask(selectedPath, container, callback);
         return;
     }
 
@@ -6377,26 +6403,30 @@ static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *display
         [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
             if (handled) return;
             handled = YES;
-            if (callback) callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
-                                                           code:2
-                                                       userInfo:@{NSLocalizedDescriptionKey: @"已取消启动。"}]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (callback) callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
+                                                               code:2
+                                                           userInfo:@{NSLocalizedDescriptionKey: @"已取消启动。"}]);
+            });
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"关闭多任务并单开" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
             if (handled) return;
             handled = YES;
-            LCSwitcher *manager = [LCSwitcher sharedManager];
-            [manager.overlayController closeAllMultitaskProcesses];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCLaunchBlockedAppSingleTask(callback);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCSwitcher *manager = [LCSwitcher sharedManager];
+                [manager.overlayController closeAllMultitaskProcesses];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    LCLaunchBlockedAppSingleTask(selectedPath, container, callback);
+                });
             });
         }]];
         UIViewController *presenter = LCTopMostPresenterViewController();
         if (presenter) {
             [presenter presentViewController:alert animated:YES completion:nil];
-        } else if (callback) {
-            callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
-                                             code:3
-                                         userInfo:@{NSLocalizedDescriptionKey: @"无法显示单开确认框，请从 LC 主列表重试。"}]);
+        } else {
+            if (callback) callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
+                                                           code:3
+                                                       userInfo:@{NSLocalizedDescriptionKey: @"无法显示单开确认框，请从 LC 主列表重试。"}]);
         }
     });
 }
