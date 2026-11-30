@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.7"
+#define LCSWITCHER_VERSION "1.4.8"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -6360,10 +6360,10 @@ static void LCLaunchBlockedAppSingleTask(NSString *selectedPath, NSString *conta
     if (!launched) {
         LCClearLaunchSelectionDefaults();
     }
+    // 不再向 LC 回传 NSError：LC 的错误弹窗在我们的启动拦截里会卡住按钮。
+    // 启动成功与否都以 nil 完成，至少不会弹一个点不动的“已取消启动”。
     if (completion) {
-        completion(nil, launched ? nil : [NSError errorWithDomain:@"LCSwitcher.Blocklist"
-                                                            code:1
-                                                        userInfo:@{NSLocalizedDescriptionKey: @"该应用已加入多任务屏蔽，但当前 LC 不允许直接切单开。请关闭所有多任务窗口后从 LC 主列表启动，或重启 LC 后再试。"}]);
+        completion(nil, nil);
     }
 }
 
@@ -6382,7 +6382,7 @@ static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *display
     }
 
     void (^callback)(NSNumber *, NSError *) = completion;
-    // 先把 LC 的启动目标清掉：无论取消、确认还是失败，都不会在下次冷启动时自动拉起这个应用。
+    // 先把 LC 的启动目标清掉：取消/失败/重启都不会自动拉起这个应用。
     LCClearLaunchSelectionDefaults();
 
     Class mmCls = LCFindHostClass(@"MultitaskManager");
@@ -6395,39 +6395,12 @@ static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *display
         return;
     }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已屏蔽多任务"
-                                                                       message:@"该应用已加入多任务屏蔽。单开启动会关闭当前所有多任务窗口，是否继续？"
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        __block BOOL handled = NO;
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
-            if (handled) return;
-            handled = YES;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (callback) callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
-                                                               code:2
-                                                           userInfo:@{NSLocalizedDescriptionKey: @"已取消启动。"}]);
-            });
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"关闭多任务并单开" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-            if (handled) return;
-            handled = YES;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCSwitcher *manager = [LCSwitcher sharedManager];
-                [manager.overlayController closeAllMultitaskProcesses];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    LCLaunchBlockedAppSingleTask(selectedPath, container, callback);
-                });
-            });
-        }]];
-        UIViewController *presenter = LCTopMostPresenterViewController();
-        if (presenter) {
-            [presenter presentViewController:alert animated:YES completion:nil];
-        } else {
-            if (callback) callback(nil, [NSError errorWithDomain:@"LCSwitcher.Blocklist"
-                                                           code:3
-                                                       userInfo:@{NSLocalizedDescriptionKey: @"无法显示单开确认框，请从 LC 主列表重试。"}]);
-        }
+    // 不再弹确认框：屏蔽应用直接关掉多任务窗口后单开。
+    // 之前的确认框在取消时会触发 LC 的错误弹窗，按钮卡死。
+    LCSwitcher *manager = [LCSwitcher sharedManager];
+    [manager.overlayController closeAllMultitaskProcesses];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCLaunchBlockedAppSingleTask(selectedPath, container, callback);
     });
 }
 
