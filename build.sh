@@ -8,7 +8,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_NAME="LCSwitcher"
-VERSION="1.4.7"
+VERSION="1.4.8"
 DYLIB_OUT="${SCRIPT_DIR}/${OUTPUT_NAME}.dylib"
 DEB_DIR="${SCRIPT_DIR}/deb_package"
 
