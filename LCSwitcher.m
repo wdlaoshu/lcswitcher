@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.4"
+#define LCSWITCHER_VERSION "1.4.5"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -193,14 +193,6 @@ static UIInterfaceOrientationMask LCDesiredAutoRotateMask(void) {
     return UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
-// 跟随系统旋转不能把「只支持横屏」的游戏强行掰成竖屏。
-// 在 App 自身支持的方向内放开旋转：横屏游戏仍然只返回横屏，竖屏 App 仍然只返回竖屏。
-static UIInterfaceOrientationMask LCRotateMaskWithinAppSupport(UIInterfaceOrientationMask original) {
-    UIInterfaceOrientationMask desired = LCDesiredAutoRotateMask();
-    UIInterfaceOrientationMask result = original & desired;
-    if (result == 0) result = original;
-    return result;
-}
 
 static NSString *LCForceAutoRotateKeyForFolder(NSString *folderName) {
     if (!folderName.length) {
@@ -358,24 +350,24 @@ static UIInterfaceOrientationMask hook_VC_supportedInterfaceOrientations(id self
         if (orig) {
             original = ((UIInterfaceOrientationMask (*)(id, SEL))orig)(self, _cmd);
             if (!gForceAutoRotateEnabled) return original;
-            return LCRotateMaskWithinAppSupport(original);
+            return LCDesiredAutoRotateMask();
         }
     }
-    return gForceAutoRotateEnabled ? LCRotateMaskWithinAppSupport(original) : original;
+    return gForceAutoRotateEnabled ? LCDesiredAutoRotateMask() : original;
 }
 
 static UIInterfaceOrientationMask hook_App_supportedInterfaceOrientationsForWindow(id self, SEL _cmd, UIWindow *window) {
     UIInterfaceOrientationMask original = orig_App_supportedInterfaceOrientationsForWindow
         ? orig_App_supportedInterfaceOrientationsForWindow(self, _cmd, window)
         : UIInterfaceOrientationMaskAllButUpsideDown;
-    return gForceAutoRotateEnabled ? LCRotateMaskWithinAppSupport(original) : original;
+    return gForceAutoRotateEnabled ? LCDesiredAutoRotateMask() : original;
 }
 
 static UIInterfaceOrientationMask hook_Delegate_supportedInterfaceOrientationsForWindow(id self, SEL _cmd, UIApplication *application, UIWindow *window) {
     UIInterfaceOrientationMask original = orig_Delegate_supportedInterfaceOrientationsForWindow
         ? orig_Delegate_supportedInterfaceOrientationsForWindow(self, _cmd, application, window)
         : UIInterfaceOrientationMaskAllButUpsideDown;
-    return gForceAutoRotateEnabled ? LCRotateMaskWithinAppSupport(original) : original;
+    return gForceAutoRotateEnabled ? LCDesiredAutoRotateMask() : original;
 }
 
 static void LCHookVCClassIfNeeded(Class cls) {
@@ -4480,14 +4472,13 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
             }
         }
     }
-    {
-        // 屏蔽应用不再出现在任何模式的抽屉；多任务里正在运行的保留到关闭，避免窗口失联。
+    if (gIsMultitaskHostMode) {
+        // 屏蔽应用不出现在多任务抽屉；正在运行的保留到关闭，避免窗口失联。
+        // 单开模式回退到旧行为：仍显示全部应用。
         NSMutableArray<LCSwitcherAppInfo *> *visibleApps = [NSMutableArray arrayWithCapacity:apps.count];
         for (LCSwitcherAppInfo *candidate in apps) {
-            if (LCIsFolderMultitaskBlocked(candidate.folderName)) {
-                if (gIsMultitaskHostMode && [runningUUIDs containsObject:candidate.dataUUID ?: @""]) {
-                    [visibleApps addObject:candidate];
-                }
+            if (LCIsFolderMultitaskBlocked(candidate.folderName) &&
+                ![runningUUIDs containsObject:candidate.dataUUID ?: @""]) {
                 continue;
             }
             [visibleApps addObject:candidate];
@@ -4808,11 +4799,6 @@ static void LCAttachBeadSettingsButtonToMultitaskNavBarIfNeeded(void) {
                 LCApplyScreenScaleNow();
             });
         }
-    }
-
-    // 被屏蔽的应用单开时不挂载微珠/抽屉，但仍保留上面的旋转/缩放 Hook。
-    if (!gIsMultitaskHostMode && LCIsFolderMultitaskBlocked([self currentGuestFolderName])) {
-        return;
     }
 
     // 宿主多任务模式下立即挂载，单任务模式下轻量延时 0.2 秒极速挂载微珠
@@ -6310,40 +6296,16 @@ static NSInteger LCHookedMultitaskSpecified(id self, SEL _cmd) {
 
 static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError *)) {
     Class shared = LCFindHostClass(@"LCSharedUtils") ?: NSClassFromString(@"LCSharedUtils");
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSString *folder = [defaults stringForKey:@"selected"];
-    NSString *container = [defaults stringForKey:@"selectedContainer"];
+    BOOL launched = NO;
+    NSString *folder = [[NSUserDefaults standardUserDefaults] stringForKey:@"selected"];
+    NSString *container = [[NSUserDefaults standardUserDefaults] stringForKey:@"selectedContainer"];
     if (![folder isKindOfClass:[NSString class]]) folder = @"";
     if (![container isKindOfClass:[NSString class]]) container = @"";
 
-    // 优先走 LC 自己的 URL 启动通道：它会从 LCAppInfo.plist 读取 classicMode，
-    // 比直接传 classicMode:0 更接近应用列表长按 Run 的原生行为。
-    BOOL launched = NO;
-    NSString *encodedFolder = LCPercentEncodeQueryValue(folder);
-    NSString *encodedContainer = LCPercentEncodeQueryValue(container);
-    NSString *urlString = encodedContainer.length
-        ? [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@&container-folder-name=%@", encodedFolder, encodedContainer]
-        : [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encodedFolder];
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (shared && url && [shared respondsToSelector:NSSelectorFromString(@"launchToGuestAppWithURL:")]) {
-        launched = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(shared, NSSelectorFromString(@"launchToGuestAppWithURL:"), url);
-    }
-
-    // 退回 classicMode 入口，但读取应用自身的 classicMode，而不是硬编码 0。
-    if (!launched && shared) {
-        NSInteger classicMode = 0;
-        NSString *docs = [LCSwitcher realHostDocumentsDirectory];
-        NSString *appPath = docs.length ? [[docs stringByAppendingPathComponent:@"Applications"] stringByAppendingPathComponent:folder] : nil;
-        NSDictionary *info = appPath.length ? [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]] : nil;
-        if ([info isKindOfClass:[NSDictionary class]] && [info[@"classicMode"] boolValue]) {
-            id cache = info[@"LCClassicModeCache"];
-            if ([cache isKindOfClass:[NSDictionary class]]) {
-                classicMode = [cache[@"defaultClassicMode"] integerValue];
-            }
-        }
+    if (shared) {
         SEL classicSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
         if ([shared respondsToSelector:classicSel]) {
-            launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, (NSUInteger)classicMode);
+            launched = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(shared, classicSel, 0);
         }
         if (!launched) {
             SEL noArgSel = NSSelectorFromString(@"launchToGuestApp");
@@ -6352,11 +6314,29 @@ static void LCLaunchBlockedAppSingleTask(void (^completion)(NSNumber *, NSError 
                 launched = YES;
             }
         }
+        if (!launched) {
+            SEL urlSel = NSSelectorFromString(@"launchToGuestAppWithURL:");
+            if ([shared respondsToSelector:urlSel]) {
+                NSString *encoded = LCPercentEncodeQueryValue(folder);
+                NSString *encodedContainer = LCPercentEncodeQueryValue(container);
+                NSString *urlString = encodedContainer.length
+                    ? [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@&container-folder-name=%@", encoded, encodedContainer]
+                    : [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded];
+                NSURL *url = [NSURL URLWithString:urlString];
+                if (url) {
+                    launched = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(shared, urlSel, url);
+                }
+            }
+        }
     }
 
-    if (!launched && url) {
-        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-        launched = YES;
+    if (!launched) {
+        NSString *encoded = LCPercentEncodeQueryValue(folder);
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded]];
+        if (url) {
+            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+            launched = YES;
+        }
     }
 
     if (completion) {
