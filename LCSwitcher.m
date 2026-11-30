@@ -25,7 +25,7 @@
 
 // 由 build.sh 通过 -DLCSWITCHER_VERSION 注入；未注入时使用这里的兜底值。
 #ifndef LCSWITCHER_VERSION
-#define LCSWITCHER_VERSION "1.4.8"
+#define LCSWITCHER_VERSION "1.4.9"
 #endif
 static NSString *const LCSwitcherVersionString = @LCSWITCHER_VERSION;
 static NSString *const LCSwitcherMultitaskFullscreenKey = @"LCSwitcher_MultitaskTrueFullscreen";
@@ -6395,12 +6395,38 @@ static void LCHookedLaunchMultitaskGuestApp(id self, SEL _cmd, NSString *display
         return;
     }
 
-    // 不再弹确认框：屏蔽应用直接关掉多任务窗口后单开。
-    // 之前的确认框在取消时会触发 LC 的错误弹窗，按钮卡死。
-    LCSwitcher *manager = [LCSwitcher sharedManager];
-    [manager.overlayController closeAllMultitaskProcesses];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LCLaunchBlockedAppSingleTask(selectedPath, container, callback);
+    // 恢复「是否关闭多任务」确认框，但取消时不再回传 NSError，
+    // 避免 LC 弹出点不动的「已取消启动」错误框。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已屏蔽多任务"
+                                                                       message:@"该应用已加入多任务屏蔽。单开启动会关闭当前所有多任务窗口，是否继续？"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        __block BOOL handled = NO;
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
+            if (handled) return;
+            handled = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                // 只结束这次启动请求，不把错误交给 LC，因此不会弹「已取消启动」。
+                if (callback) callback(nil, nil);
+            });
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"关闭多任务并单开" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+            if (handled) return;
+            handled = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCSwitcher *manager = [LCSwitcher sharedManager];
+                [manager.overlayController closeAllMultitaskProcesses];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    LCLaunchBlockedAppSingleTask(selectedPath, container, callback);
+                });
+            });
+        }]];
+        UIViewController *presenter = LCTopMostPresenterViewController();
+        if (presenter) {
+            [presenter presentViewController:alert animated:YES completion:nil];
+        } else if (callback) {
+            callback(nil, nil);
+        }
     });
 }
 
